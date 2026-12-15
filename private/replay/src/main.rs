@@ -1,3 +1,5 @@
+mod pauses;
+
 use source2_demo::prelude::*;
 use source2_demo::proto::{prost::decode_length_delimiter, EDemoCommands};
 use std::{
@@ -39,7 +41,7 @@ fn check_footer(file: &mut File) -> Result<()> {
 }
 
 // An observer error is the parser's early exit. Only this typed signal means
-// success. Reading on can hit an unrelated entity's field limit in 0.5.11.
+// success on the fast, difficulty-only path.
 #[derive(Debug)]
 struct Found(i32);
 impl fmt::Display for Found {
@@ -49,28 +51,35 @@ impl fmt::Display for Found {
 }
 impl Error for Found {}
 
-#[derive(Default)]
-struct Midway;
+struct Midway {
+    scan_pauses: bool,
+    raw: Option<i32>,
+}
 impl Observer for Midway {
     fn interests(&self) -> Interests {
         Interests::ENTITY_STATE | Interests::ENTITY_EVENTS
     }
     fn on_entity(&mut self, ctx: &Context, event: EntityEvents, entity: &Entity) -> ObserverResult {
-        if event == EntityEvents::Created && entity.class().name() == "CDOTA_DarkCarnival_GameMode"
+        if ctx.tick() <= 120
+            && event == EntityEvents::Created
+            && entity.class().name() == "CDOTA_DarkCarnival_GameMode"
         {
             let rules = ctx.entities().get_by_class_name("CDOTAGamerulesProxy")?;
             let mode: i32 = property!(rules, "m_pGameRules.m_iGameMode");
             let handle: u32 = property!(rules, "m_pGameRules.m_hGameModeEntity");
             if mode == 19 && handle == entity.handle() {
                 let raw: i32 = property!(rules, "m_pGameRules.m_nCustomGameDifficulty");
-                return Err(Found(raw).into());
+                if !self.scan_pauses {
+                    return Err(Found(raw).into());
+                }
+                self.raw = Some(raw);
             }
         }
         Ok(())
     }
 }
 
-fn extract(path: &Path, expected: Option<u64>) -> Result<i32> {
+fn extract(path: &Path, expected: Option<u64>, scan_pauses: bool) -> Result<(i32, Option<u32>)> {
     let mut file = File::open(path)?;
     check_footer(&mut file)?;
     let mut parser = Parser::from_reader(file)?;
@@ -86,9 +95,22 @@ fn extract(path: &Path, expected: Option<u64>) -> Result<i32> {
     if expected.is_some_and(|id| id != dota.match_id()) {
         return Err("unexpected match id".into());
     }
-    parser.register_observer::<Midway>();
+    let midway = parser.add_observer(Midway {
+        scan_pauses,
+        raw: None,
+    });
+    if scan_pauses {
+        let pauses = parser.register_observer::<pauses::Pauses>();
+        parser.run_to_end()?;
+        let raw = midway.borrow().raw.ok_or("Midway game rules not found")?;
+        let info = parser.replay_info();
+        let seconds = pauses
+            .borrow()
+            .finish(info.playback_ticks(), info.playback_frames());
+        return Ok((raw, seconds));
+    }
     match parser.run_to_tick(120) {
-        Err(ParserError::ObserverError(e)) => Ok(e.downcast::<Found>()?.0),
+        Err(ParserError::ObserverError(e)) => Ok((e.downcast::<Found>()?.0, None)),
         Err(e) => Err(e.into()),
         Ok(()) => Err("Midway game rules not found".into()),
     }
@@ -106,15 +128,26 @@ fn difficulty_json(raw: i32) -> String {
 
 fn main() -> Result<()> {
     let args: Vec<_> = env::args_os().skip(1).collect();
-    let (path, expected) = match args.as_slice() {
-        [path] => (path, None),
-        [flag, id, path] if flag == "--match-id" => {
-            (path, Some(id.to_str().ok_or("invalid match id")?.parse()?))
+    let (args, expected) = match args.as_slice() {
+        [flag, id, rest @ ..] if flag == "--match-id" => {
+            (rest, Some(id.to_str().ok_or("invalid match id")?.parse()?))
         }
-        _ => return Err("usage: midway-replay [--match-id ID] FILE.dem".into()),
+        args => (args, None),
     };
-    let difficulty = difficulty_json(extract(Path::new(path), expected)?);
-    println!(r#"{{"difficulty":{difficulty},"insanity_level":null}}"#);
+    let (path, scan_pauses) = match args {
+        [path] => (path, false),
+        [flag, path] if flag == "--pauses" => (path, true),
+        _ => return Err("usage: midway-replay [--match-id ID] [--pauses] FILE.dem".into()),
+    };
+    let (raw, seconds) = extract(Path::new(path), expected, scan_pauses)?;
+    let difficulty = difficulty_json(raw);
+    let extra = if scan_pauses {
+        let value = seconds.map_or_else(|| "null".to_owned(), |n| n.to_string());
+        format!(r#","pause_seconds":{value}"#)
+    } else {
+        String::new()
+    };
+    println!(r#"{{"difficulty":{difficulty},"insanity_level":null{extra}}}"#);
     Ok(())
 }
 
@@ -137,11 +170,17 @@ mod tests {
     #[ignore = "requires the four client-confirmed replay files in MIDWAY_DEMOS"]
     fn client_confirmed() {
         let dir = env::var_os("MIDWAY_DEMOS").expect("set MIDWAY_DEMOS");
-        for id in [9129135681, 9129241145, 9128994846, 9126972001] {
+        for (id, seconds) in [
+            (9129135681, 667),
+            (9129241145, 644),
+            (9128994846, 397),
+            (9126972001, 787),
+        ] {
             let path = Path::new(&dir).join(format!("{id}.dem"));
-            assert_eq!(extract(&path, Some(id)).unwrap(), 3);
+            assert_eq!(extract(&path, Some(id), false).unwrap(), (3, None));
+            assert_eq!(extract(&path, Some(id), true).unwrap(), (3, Some(seconds)));
             assert_eq!(
-                extract(&path, Some(id + 1)).unwrap_err().to_string(),
+                extract(&path, Some(id + 1), true).unwrap_err().to_string(),
                 "unexpected match id"
             );
         }

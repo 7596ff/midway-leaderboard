@@ -44,8 +44,10 @@ replays serially per pass. OpenDota's reported minute budget (10 units per parse
 request) controls throughput; enrichment reserves 240 units of daily headroom
 for collection. Both providers' retry delays are persisted. The live HTTP
 endpoint only reads the last JSON
-snapshot. Pause time is the sum of parsed OpenDota pause durations, not evidence
-of shopping. `null` is unknown, never zero. Unchecking **Include paused runs**
+snapshot. Pause time comes from parsed OpenDota data when available. If it is
+missing, `--replay-pauses` derives the same per-pause whole-second totals from a
+complete replay. Neither source is evidence of shopping. `null` is unknown,
+never zero. Unchecking **Include paused runs**
 keeps only known zero-pause matches. Difficulty filters apply within the same
 100 rows and use only a value verified from a replay.
 

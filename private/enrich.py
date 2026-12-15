@@ -21,6 +21,9 @@ CREATE TABLE IF NOT EXISTS enrichment (
  parse_state TEXT, parse_job TEXT, extract_after INTEGER NOT NULL DEFAULT 0,
  extract_key TEXT, difficulty TEXT, insanity_level INTEGER
 );
+CREATE TABLE IF NOT EXISTS replay_pause (
+ id INTEGER PRIMARY KEY, seconds INTEGER, extract_key TEXT NOT NULL
+);
 """
 DAY = 86400
 MIB = 1024 * 1024
@@ -156,14 +159,26 @@ def difficulty_result(raw):
     return (str(difficulty) if difficulty is not None else None, level)
 
 
-def run_extractor(extractor, mid, replay, scratch):
+def replay_pause_result(raw):
+    seconds = json.loads(raw).get('pause_seconds')
+    if seconds is not None and (type(seconds) is not int or not 0<=seconds<=DAY):
+        raise ValueError('unrecognized replay pause total')
+    return seconds
+
+
+def run_extractor(extractor, mid, replay, scratch, *, pauses=False):
     # The parser is a pinned local executable, never a command supplied by a request.
-    result_path = scratch/'result.json'
+    result_path = scratch/('pause-result.json' if pauses else 'result.json')
     with result_path.open('xb') as result:
-        subprocess.run([str(extractor), '--match-id',str(mid),str(replay)], cwd=scratch, stdin=subprocess.DEVNULL,
-                       stdout=result, stderr=subprocess.DEVNULL, timeout=60, check=True)
+        command=[str(extractor),'--match-id',str(mid)]
+        if pauses:
+            command.append('--pauses')
+        subprocess.run([*command,str(replay)],cwd=scratch,stdin=subprocess.DEVNULL,
+                       stdout=result,stderr=subprocess.DEVNULL,timeout=60,check=True)
     with result_path.open('rb') as f:
-        return difficulty_result(f.read(2049))
+        raw=f.read(2049)
+    difficulty,level=difficulty_result(raw)
+    return (difficulty,level,replay_pause_result(raw)) if pauses else (difficulty,level)
 
 
 def enrich_top(state, db, api, top, remember_match, quota, args, now):
@@ -175,7 +190,8 @@ def enrich_top(state, db, api, top, remember_match, quota, args, now):
     def candidate_rows():
         # Exactly one bounded lookup per leaderboard candidate; no scans of the archive.
         return [(mid,duration,*db.execute("""SELECT od_parsed,pause_seconds,replay_url,lookup_after,
-                  parse_state,request_after,extract_key,extract_after FROM enrichment WHERE id=?""",(mid,)).fetchone())
+                  parse_state,request_after,enrichment.extract_key,extract_after,difficulty,
+                  replay_pause.extract_key,replay_pause.seconds FROM enrichment LEFT JOIN replay_pause USING(id) WHERE id=?""",(mid,)).fetchone())
                 for mid,duration in top]
 
     # Check never-visited/oldest-due candidates first so one unreadable row cannot starve new ones.
@@ -237,10 +253,13 @@ def enrich_top(state, db, api, top, remember_match, quota, args, now):
             return candidate if candidate is not None and candidate.is_file() else None
 
         available = [(row,local_demo(row[0])) for row in candidate_rows()]
-        for (mid,_,_,_,url,_,_,_,old_key,due), local in sorted(available,key=lambda item:item[1] is None):
+        for (mid,_,_,api_pause,url,_,_,_,old_key,due,old_difficulty,pause_key,local_pause), local in sorted(available,key=lambda item:item[1] is None):
             if counts['replays']>=args.replays or time.monotonic()>=deadline:
                 break
-            if old_key==key or due>now:
+            needs_difficulty = old_difficulty is None and old_key!=key
+            needs_pause = (getattr(args,'replay_pauses',False) and api_pause is None
+                           and local_pause is None and pause_key!=key)
+            if not (needs_difficulty or needs_pause) or due>now:
                 continue
             if local is None and (not url or blocked_until(db,'enrich_valve_after')>now):
                 continue
@@ -255,7 +274,15 @@ def enrich_top(state, db, api, top, remember_match, quota, args, now):
                         replay = local.resolve()
                         if not 0 < replay.stat().st_size <= 512*MIB:
                             raise ValueError('local replay size limit exceeded')
-                    difficulty, level = run_extractor(extractor,mid,replay,scratch)
+                    if needs_pause:
+                        try:
+                            difficulty,level,seconds = run_extractor(extractor,mid,replay,scratch,pauses=True)
+                        except (ValueError,subprocess.CalledProcessError):
+                            # Some demos can verify the opening difficulty but not the full pause stream.
+                            seconds = None
+                            difficulty,level = run_extractor(extractor,mid,replay,scratch) if needs_difficulty else (None,None)
+                    else:
+                        difficulty,level = run_extractor(extractor,mid,replay,scratch)
             except HTTPError as e:
                 status, delay = e.code, retry_delay(e.headers.get('Retry-After',''),120)
                 e.close()
@@ -272,9 +299,17 @@ def enrich_top(state, db, api, top, remember_match, quota, args, now):
                 print(f'Replay {mid}: not available or not yet decoded',flush=True)
                 continue
             with db:
-                db.execute('UPDATE enrichment SET extract_key=?,difficulty=?,insanity_level=?,extract_after=0 WHERE id=?',
-                           (key,difficulty,level,mid))
-            counts['difficulty_known'] += difficulty is not None
+                if needs_pause:
+                    db.execute('INSERT OR REPLACE INTO replay_pause VALUES(?,?,?)',(mid,seconds,key))
+                if needs_difficulty:
+                    db.execute('UPDATE enrichment SET extract_key=?,difficulty=?,insanity_level=?,extract_after=0 WHERE id=?',
+                               (key,difficulty,level,mid))
+                else:
+                    db.execute('UPDATE enrichment SET extract_after=0 WHERE id=?',(mid,))
+            if needs_difficulty:
+                counts['difficulty_known'] += difficulty is not None
+            if needs_pause:
+                counts['pause_known'] += seconds is not None
     if counts:
         print('Enrichment pass:',dict(counts),flush=True)
     return bool(counts)

@@ -101,6 +101,35 @@ class TestEnrich(unittest.TestCase):
             executable.chmod(0o700)
             assert e.run_extractor(executable,45,replay,p)==('3',None)
 
+    def test_replay_fills_missing_pause_without_touching_known_difficulty(self):
+        from unittest.mock import patch
+        with TemporaryDirectory() as d,m.archive(Path(d)) as db:
+            p=Path(d); executable=p/'extractor';executable.touch(mode=0o700)
+            for mid in (1,2):
+                (p/f'{mid}.dem').write_bytes(b'fixture')
+                m.cache_match_details(db,mid,950,details(mid,True,[] if mid==2 else None),NOW)
+            with db:
+                db.execute("UPDATE enrichment SET difficulty='3',extract_key='prior'")
+                m.save_rows(db,[[mid,m.START,950,True,[23,24,25,26]] for mid in (1,2)])
+            args=settings(details=0,replays=2,extractor=executable,local_replays=p,replay_pauses=True)
+            with patch.object(e,'run_extractor',return_value=('1',None,6)) as extract:
+                for now in (NOW,NOW+60):
+                    e.enrich_top(p,db,Fake(),[(1,950),(2,950)],m.cache_match_details,m.Quota,args,now)
+                extract.assert_called_once()
+                assert extract.call_args.args[1]==1 and extract.call_args.kwargs=={'pauses':True}
+            assert db.execute('SELECT id,seconds FROM replay_pause').fetchall()==[(1,6)]
+            m.atomic(p/'heroes.json',{})
+            m.make_snapshot(p,db,Fake(),0)
+            rows=json.loads((p/'matches.json').read_text())['matches']
+            assert [(r['difficulty'],r['pause_seconds']) for r in rows]==[(3,6),(3,0)]
+            m.cache_match_details(db,1,950,details(1,True,[]),NOW+120)
+            m.make_snapshot(p,db,Fake(),0)
+            rows=json.loads((p/'matches.json').read_text())['matches']
+            assert [r['pause_seconds'] for r in rows]==[0,0]
+            assert e.replay_pause_result(b'{"pause_seconds":0}')==0
+            assert e.replay_pause_result(b'{"pause_seconds":null}') is None
+            with self.assertRaises(ValueError):e.replay_pause_result(b'{"pause_seconds":true}')
+
     def test_quota_defers_a_rejected_submission(self):
         class Limited(Fake):
             def request_parse(self,mid):

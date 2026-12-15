@@ -242,7 +242,8 @@ def make_snapshot(state, db, api, detail_budget, *, published_at=None):
             except (OSError, ValueError):
                 pass  # Show hero-only fallback and retry when a detail becomes available.
         pairs = pairs if pairs is not None else [(i,None) for i in json.loads(heroes)]
-        details=db.execute('SELECT pause_seconds,difficulty,insanity_level FROM enrichment WHERE id=?',(mid,)).fetchone()
+        details=db.execute("""SELECT COALESCE(enrichment.pause_seconds,replay_pause.seconds),difficulty,insanity_level
+            FROM enrichment LEFT JOIN replay_pause USING(id) WHERE id=?""",(mid,)).fetchone()
         records.append({'match_id':mid,'duration':duration,'start_time':start,**enrich.snapshot_fields(details),'players':[
             {'hero_id':hid,'hero':known.get(str(hid),{}).get('localized_name') or f'Hero {hid}', 'player':player}
             for hid,player in pairs]})
@@ -357,6 +358,7 @@ def main():
     cli.add_argument('--parse-requests',type=int,choices=range(0,9),default=0,metavar='0..8')
     cli.add_argument('--replays',type=int,choices=range(0,9),default=0,metavar='0..8')
     cli.add_argument('--extractor',type=Path)
+    cli.add_argument('--replay-pauses',action='store_true')
     cli.add_argument('--local-replays',type=Path)
     cli.add_argument('--scratch',type=Path)
     cli.add_argument('--pass-seconds',type=int,choices=range(1,121),default=45,metavar='1..120')
