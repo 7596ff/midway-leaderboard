@@ -60,15 +60,26 @@ class OpenDota:
             time.sleep(61 - time.time() % 60)
         self.minute = int(time.time()) // 60
         req = Request(API + path, headers={'Accept': 'application/json', 'User-Agent': 'midway-leaderboard/1'})
-        try:
-            with urlopen(req, timeout=20) as res:
-                remain = res.headers.get('X-Rate-Limit-Remaining-Minute')
-                self.remaining = int(remain) if remain and re.fullmatch(r'-?\d+', remain) else None
-                buf = res.read(8_000_001)
-        except HTTPError as e:
-            if e.code == 429:
-                raise Quota('OpenDota quota exhausted') from None
-            raise
+        for attempt in range(2):
+            try:
+                with urlopen(req, timeout=20) as res:
+                    remain = res.headers.get('X-Rate-Limit-Remaining-Minute')
+                    self.remaining = int(remain) if remain and re.fullmatch(r'-?\d+', remain) else None
+                    buf = res.read(8_000_001)
+                break
+            except HTTPError as e:
+                if e.code != 429:
+                    raise
+                raw_delay = e.headers.get('Retry-After', '')
+                daily = e.headers.get('X-Rate-Limit-Remaining-Day', '')
+                e.close()
+                if attempt or not explorer or (re.fullmatch(r'-?\d+', daily) and int(daily) < 10):
+                    raise Quota('OpenDota quota exhausted; keeping last snapshot') from None
+                delay = int(raw_delay) if raw_delay.isdecimal() else 65
+                if delay > 120:
+                    raise Quota('OpenDota asked for a longer backoff; keeping last snapshot') from None
+                time.sleep(max(1, delay))
+                self.minute = int(time.time()) // 60
         if len(buf) > 8_000_000:
             raise ValueError('Oversized OpenDota response')
         return json.loads(buf)
@@ -289,7 +300,7 @@ def main():
     cli.add_argument('--site',type=Path)
     cli.add_argument('--port',type=int,default=8146)
     cli.add_argument('--seed-from',type=lambda d:int(datetime.strptime(d,'%Y-%m-%d').replace(tzinfo=timezone.utc).timestamp()))
-    cli.add_argument('--pages',type=int,choices=range(0,25),default=12,metavar='0..24')
+    cli.add_argument('--pages',type=int,choices=range(0,25),default=8,metavar='0..24')
     cli.add_argument('--details',type=int,choices=range(0,101),default=30,metavar='0..100')
     args=cli.parse_args()
     if args.seed_from is not None and not START<=args.seed_from<=int(time.time()): cli.error('seed date is outside the event')
@@ -300,7 +311,10 @@ def main():
             print(f'Listening on 127.0.0.1:{args.port}',flush=True)
             server.serve_forever()
     else:
-        sync(args.state,args)
+        try:
+            sync(args.state,args)
+        except Quota as e:
+            cli.exit(1,f'{e}\n')
 
 
 if __name__=='__main__':

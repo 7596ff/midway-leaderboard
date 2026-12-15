@@ -27,6 +27,14 @@ and save the next snapshot atomically. The production `serve` command serves onl
 files. Run the tests with `cd private && python3 -m unittest -v`.
 
 Do not publish the archive, credentials, or an unrestricted API. Pages publishes
-only the static frontend and the derived top-100 snapshot. Hero icon paths come
+only the static frontend and the derived top-100 snapshot. Athena sends the
+snapshot out to GitHub, rather than giving GitHub access to the loopback service.
+`private/publish.py` updates only `docs/matches.json` on `main`. To enable hourly
+publication on Athena, install a fine-grained token restricted to this repository
+with **Contents: Read and write** in `$HOME/.local/state/midway-leaderboard/github-token`
+(mode `0600`). Without that file, the private collection still runs and the
+publisher is skipped. The token never goes into Git, Pages, or the browser.
+
+Hero icon paths come
 from [dotaconstants](https://github.com/odota/dotaconstants); the images are Valve assets,
 not covered by the MIT license for this project's code.

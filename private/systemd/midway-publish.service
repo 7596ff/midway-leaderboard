@@ -1,0 +1,11 @@
+[Unit]
+Description=Publish the Midway top 100 snapshot to GitHub Pages
+Requires=midway-leaderboard.service
+After=midway-leaderboard.service
+ConditionPathExists=%S/midway-leaderboard/github-token
+
+[Service]
+Type=oneshot
+UMask=0077
+NoNewPrivileges=true
+ExecStart=%h/midway-leaderboard/private/python/bin/python3 %h/midway-leaderboard/private/publish.py 7596ff/midway-leaderboard --token-file %S/midway-leaderboard/github-token
