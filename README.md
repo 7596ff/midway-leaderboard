@@ -27,13 +27,12 @@ and save the next snapshot atomically. The production `serve` command serves onl
 files. Run the tests with `cd private && python3 -m unittest -v`.
 
 Do not publish the archive, credentials, or an unrestricted API. Pages publishes
-only the static frontend and the derived top-100 snapshot. Athena sends the
-snapshot out to GitHub, rather than giving GitHub access to the loopback service.
-`private/publish.py` updates only `docs/matches.json` on `main`. To enable hourly
-publication on Athena, install a fine-grained token restricted to this repository
-with **Contents: Read and write** in `$HOME/.local/state/midway-leaderboard/github-token`
-(mode `0600`). Without that file, the private collection still runs and the
-publisher is skipped. The token never goes into Git, Pages, or the browser.
+only the static frontend and a seed snapshot as fallback. The production page
+fetches the live top-100 JSON from `https://athena.tail8f8986.ts.net:10000/matches.json`.
+Athena's public HTTPS proxy forwards to the loopback API, which exposes only
+`GET /matches.json`. The SQLite archive and collector remain private. No GitHub
+token is needed for data updates. Visitors see an explicit fallback warning
+if the live request fails; the fallback is not updated hourly.
 
 Hero icon paths come
 from [dotaconstants](https://github.com/odota/dotaconstants); the images are Valve assets,

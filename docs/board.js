@@ -84,7 +84,7 @@ function render(rows) {
   }
 }
 
-function showCoverage(data, partial) {
+function showCoverage(data, partial, fallback) {
   const updated = new Date(data.updated_at);
   document.querySelector("#updated").textContent = `Updated ${stamp(updated)} ET`;
   const from = data.coverage_from && stamp(new Date(data.coverage_from));
@@ -97,6 +97,7 @@ function showCoverage(data, partial) {
   const notice = document.querySelector("#notice");
   function refreshNotice() {
     const warnings = [];
+    if (fallback) warnings.push("Live data is unavailable. Showing the last published snapshot.");
     if (partial) warnings.push("Partial coverage. Some runs may be missing.");
     if (Date.now() - updated > 2 * 60 * 60 * 1000) {
       warnings.push("This snapshot is over two hours old. Reload to check for updates.");
@@ -118,15 +119,35 @@ function usable(match) {
     && match.players.every(p => typeof p?.hero === "string" && p.hero);
 }
 
+const PUBLIC_FEED = "https://athena.tail8f8986.ts.net:10000/matches.json";
+
+async function readSnapshot(url, timeout) {
+  const response = await fetch(url, { credentials: "omit", signal: AbortSignal.timeout(timeout) });
+  if (!response.ok) throw new Error(`HTTP ${response.status}`);
+  const data = await response.json();
+  if (!Array.isArray(data?.matches) || !Number.isFinite(Date.parse(data.updated_at))) {
+    throw new Error("Invalid snapshot");
+  }
+  return data;
+}
+
 async function load() {
   status.textContent = "Loading leaderboard…";
   try {
-    const response = await fetch("./matches.json", { cache: "no-cache" });
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
-    const data = await response.json();
+    let data, fallback = false;
+    if (location.hostname === "7596ff.github.io") {
+      try {
+        data = await readSnapshot(PUBLIC_FEED, 4500);
+      } catch {
+        fallback = true;
+        data = await readSnapshot("./matches.json", 4500);
+      }
+    } else {
+      data = await readSnapshot("./matches.json", 4500);
+    }
     const matches = data.matches.filter(usable);
     const rows = matches.slice(0, 100).map(matchRow);
-    showCoverage(data, data.partial || matches.length !== data.matches.length);
+    showCoverage(data, data.partial || matches.length !== data.matches.length, fallback);
     search.disabled = !rows.length;
     search.addEventListener("input", () => render(rows));
     render(rows);

@@ -1,6 +1,5 @@
 [Unit]
 Description=Collect Midway of Madness matches from OpenDota
-OnSuccess=midway-publish.service
 
 [Service]
 Type=oneshot

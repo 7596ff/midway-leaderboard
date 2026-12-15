@@ -280,12 +280,16 @@ def handler(state, preview_site=None):
                 data=(state/'matches.json').read_bytes()
             except FileNotFoundError:
                 self.send_error(503,'Snapshot not ready');return
-            self.respond(data,'application/json; charset=utf-8')
-        def respond(self,data,mime):
+            self.respond(data,'application/json; charset=utf-8', snapshot=True)
+        def respond(self,data,mime,*,snapshot=False):
             self.send_response(200)
             self.send_header('Content-Type',mime)
             self.send_header('Content-Length',str(len(data)))
-            self.send_header('Cache-Control','no-cache')
+            if snapshot and preview_site is None:
+                self.send_header('Access-Control-Allow-Origin','*')
+                self.send_header('Cache-Control','public, max-age=60')
+            else:
+                self.send_header('Cache-Control','no-cache')
             self.send_header('X-Content-Type-Options','nosniff')
             self.end_headers()
             self.wfile.write(data)
