@@ -34,6 +34,35 @@ function heroIcon(id, hero) {
   return img;
 }
 
+function difficultyOf(match) {
+  const level = match.difficulty;
+  if (level === "insanity" || (Number.isInteger(level) && level >= 1 && level <= 5)) return level;
+  return null;
+}
+
+function sigil(match) {
+  const badge = document.createElement("span");
+  const difficulty = difficultyOf(match);
+  badge.className = "sigil";
+  badge.setAttribute("role", "img");
+  if (difficulty === "insanity") {
+    const level = match.insanity_level;
+    const known = Number.isSafeInteger(level) && level > 0;
+    badge.classList.add("insanity");
+    badge.textContent = known ? `∞${level}` : "∞";
+    badge.title = known ? `Insanity level ${level}` : "Insanity";
+  } else if (difficulty) {
+    badge.textContent = difficulty;
+    badge.title = `Difficulty ${difficulty}`;
+  } else {
+    badge.classList.add("unknown");
+    badge.textContent = "?";
+    badge.title = "Difficulty unknown";
+  }
+  badge.setAttribute("aria-label", badge.title);
+  return badge;
+}
+
 function matchRow(match) {
   const row = document.createElement("tr");
   const link = document.createElement("a");
@@ -42,7 +71,16 @@ function matchRow(match) {
   link.rel = "noopener noreferrer";
   link.title = `OpenDota match ${match.match_id}`;
   link.textContent = clock(match.duration);
-  row.insertCell().append(link);
+  row.insertCell().append(link, sigil(match));
+
+  const paused = row.insertCell();
+  if (Number.isSafeInteger(match.pause_seconds) && match.pause_seconds >= 0) {
+    paused.textContent = clock(match.pause_seconds);
+  } else {
+    paused.textContent = "—";
+    paused.title = "Pause time unknown";
+    paused.setAttribute("aria-label", paused.title);
+  }
 
   const roster = document.createElement("ul");
   roster.className = "heroes";
@@ -66,10 +104,23 @@ function matchRow(match) {
   return row;
 }
 
-function render(rows) {
-  body.replaceChildren(...rows);
-  status.hidden = rows.length > 0;
-  status.textContent = rows.length ? "" : "No qualifying wins yet.";
+function render(matches) {
+  const filters = document.querySelector("#filters");
+  const includePauses = document.querySelector("#include-pauses");
+  const rows = matches.map(match => ({ match, row: matchRow(match) }));
+  function applyFilters() {
+    const difficulty = filters.querySelector("input[name=difficulty]:checked").value;
+    const visible = rows.filter(({ match }) =>
+      (difficulty === "all" || String(difficultyOf(match)) === difficulty)
+      && (includePauses.checked || match.pause_seconds === 0)
+    );
+    body.replaceChildren(...visible.map(({ row }) => row));
+    status.hidden = visible.length > 0;
+    status.textContent = visible.length ? "" : matches.length
+      ? "No wins match these filters in the top 100." : "No qualifying wins yet.";
+  }
+  filters.addEventListener("change", applyFilters);
+  applyFilters();
 }
 
 function showCoverage(data, fallback) {
@@ -132,10 +183,8 @@ async function load() {
     } else {
       data = await readSnapshot("./matches.json", 4500);
     }
-    const matches = data.matches.filter(usable);
-    const rows = matches.slice(0, 100).map(matchRow);
     showCoverage(data, fallback);
-    render(rows);
+    render(data.matches.slice(0, 100).filter(usable));
   } catch {
     status.textContent = "Could not load the leaderboard. Reload to try again.";
   }

@@ -3,5 +3,6 @@ __pycache__/
 *.sqlite3*
 .env*
 /private/python
+/private/replay/target/
 /private/preview-state/
 /docs/.partial

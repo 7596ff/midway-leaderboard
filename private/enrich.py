@@ -1,0 +1,237 @@
+"""Enrich only the current leaderboard; no network or parsing in the public handler."""
+import bz2
+from collections import Counter
+from hashlib import file_digest
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+from tempfile import TemporaryDirectory
+from urllib.error import HTTPError
+from urllib.request import HTTPRedirectHandler, ProxyHandler, build_opener
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS enrichment (
+ id INTEGER PRIMARY KEY, od_parsed INTEGER, pause_seconds INTEGER, replay_url TEXT,
+ lookup_after INTEGER NOT NULL DEFAULT 0, request_after INTEGER NOT NULL DEFAULT 0,
+ parse_state TEXT, parse_job TEXT, extract_after INTEGER NOT NULL DEFAULT 0,
+ extract_key TEXT, difficulty TEXT, insanity_level INTEGER
+);
+"""
+DAY = 86400
+MIB = 1024 * 1024
+REPLAY_URL = re.compile(r'https?://replay[0-9]{1,5}\.valve\.net/570/([1-9][0-9]{0,18})_([0-9]{1,12})\.dem\.bz2')
+
+
+def valve_url(url, mid):
+    # This comes from OpenDota over TLS, not from the public API or a browser.
+    # Valve advertises HTTP replay URLs; those hosts do not all provide HTTPS.
+    m = REPLAY_URL.fullmatch(url) if isinstance(url, str) else None
+    return url if m and m[1] == str(mid) else None
+
+
+def pause_seconds(doc):
+    if (doc.get('od_data') or {}).get('has_parsed') is not True:
+        return None
+    rows = doc.get('pauses')
+    if not isinstance(rows, list) or len(rows) > 1000:
+        return None
+    durations = [p.get('duration') if isinstance(p, dict) else None for p in rows]
+    if any(type(v) is not int or not 0 <= v <= DAY for v in durations):
+        return None
+    return sum(durations)
+
+
+def remember(db, mid, doc, now):
+    parsed = (doc.get('od_data') or {}).get('has_parsed') is True
+    with db:
+        db.execute("""INSERT INTO enrichment(id,od_parsed,pause_seconds,replay_url,lookup_after)
+            VALUES(?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET
+            od_parsed=MAX(COALESCE(enrichment.od_parsed,0),excluded.od_parsed),
+            pause_seconds=COALESCE(excluded.pause_seconds,enrichment.pause_seconds),
+            replay_url=COALESCE(excluded.replay_url,enrichment.replay_url),
+            lookup_after=excluded.lookup_after""",
+            (mid, parsed, pause_seconds(doc), valve_url(doc.get('replay_url'),mid), now+(DAY if parsed else 3600)))
+
+
+def snapshot_fields(row):
+    if row is None:
+        return {'pause_seconds':None,'difficulty':None,'insanity_level':None}
+    pause, difficulty, insanity = row
+    return {'pause_seconds':pause,'difficulty':int(difficulty) if difficulty in ('1','2','3','4','5') else difficulty,
+            'insanity_level':insanity}
+
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, *_a, **_kw):
+        return None
+
+
+def copy_limited(source, target, maximum):
+    total = 0
+    while chunk := source.read(min(MIB, maximum-total+1)):
+        total += len(chunk)
+        if total > maximum:
+            raise ValueError('replay size limit exceeded')
+        target.write(chunk)
+    if not total:
+        raise ValueError('empty replay')
+
+
+def download(url, mid, dest):
+    if not valve_url(url,mid):
+        raise ValueError('not a Valve replay URL for this match')
+    opener = build_opener(ProxyHandler({}), NoRedirect())
+    packed = dest.with_suffix('.dem.bz2')
+    with opener.open(url,timeout=12) as response, packed.open('xb') as output:
+        copy_limited(response,output,128*MIB)
+    unpack_replay(packed,dest)
+    packed.unlink()
+
+
+def unpack_replay(packed, dest):
+    with packed.open('rb') as data:
+        magic=data.read(4)
+    with dest.open('xb') as output:
+        if magic.startswith(b'BZh'):
+            with bz2.open(packed,'rb') as source:
+                copy_limited(source,output,512*MIB)
+        elif magic==b'\x28\xb5\x2f\xfd':
+            # Valve sometimes advertises .dem.bz2 for a Zstandard stream.
+            zstd=shutil.which('zstd')
+            if zstd is None:
+                raise ValueError('zstd is required for this Valve replay')
+            proc=subprocess.Popen([zstd,'-dc','--memory=128MB','--',str(packed)],
+                                  stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL)
+            try:
+                with proc.stdout as source:
+                    copy_limited(source,output,512*MIB)
+                if proc.wait(timeout=10)!=0:
+                    raise ValueError('invalid Zstandard replay')
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+        else:
+            raise ValueError('unknown replay compression')
+
+
+def difficulty_result(raw):
+    if len(raw) > 2048:
+        raise ValueError('unexpected replay extractor output')
+    data = json.loads(raw)
+    if not isinstance(data,dict):
+        raise ValueError('unexpected replay extractor output')
+    difficulty = data.get('difficulty')
+    level = data.get('insanity_level')
+    if difficulty is not None and difficulty != 'insanity' and not (type(difficulty) is int and 1<=difficulty<=5):
+        raise ValueError('unrecognized difficulty')
+    if level is not None and (difficulty != 'insanity' or type(level) is not int or not 0<level<=1000):
+        raise ValueError('unrecognized insanity level')
+    return (str(difficulty) if difficulty is not None else None, level)
+
+
+def run_extractor(extractor, mid, replay, scratch):
+    # The parser is a pinned local executable, never a command supplied by a request.
+    result_path = scratch/'result.json'
+    with result_path.open('xb') as result:
+        subprocess.run([str(extractor), '--match-id',str(mid),str(replay)], cwd=scratch, stdin=subprocess.DEVNULL,
+                       stdout=result, stderr=subprocess.DEVNULL, timeout=60, check=True)
+    with result_path.open('rb') as f:
+        return difficulty_result(f.read(2049))
+
+
+def enrich_top(state, db, api, top, remember_match, quota, args, now):
+    counts = Counter()
+    with db:
+        db.executemany('INSERT OR IGNORE INTO enrichment(id) VALUES(?)',((mid,) for mid,_ in top))
+
+    def candidate_rows():
+        # Exactly one bounded lookup per leaderboard candidate; no scans of the archive.
+        return [(mid,duration,*db.execute("""SELECT od_parsed,pause_seconds,replay_url,lookup_after,
+                  parse_state,request_after,extract_key,extract_after FROM enrichment WHERE id=?""",(mid,)).fetchone())
+                for mid,duration in top]
+
+    # Check never-visited/oldest-due candidates first so one unreadable row cannot starve new ones.
+    eligible = sorted(candidate_rows(),key=lambda r:r[5])
+    rate_limited = False
+    for mid,duration,parsed,pause,url,due,*_ in eligible:
+        if counts['details']>=args.details or (parsed and pause is not None and url) or due>now:
+            continue
+        counts['details'] += 1
+        try:
+            remember_match(db,mid,duration,api.get(f'matches/{mid}'),now)
+        except quota:
+            rate_limited = True
+            break
+        except (OSError, ValueError):
+            with db:
+                db.execute('UPDATE enrichment SET lookup_after=? WHERE id=?',(now+3600,mid))
+
+    if not rate_limited:
+        for mid,_,parsed,_,_,_,status,request_after,*_ in candidate_rows():
+            if counts['parse_requests']>=args.parse_requests or parsed != 0 or status is not None or request_after>now:
+                continue
+            # Reserve before POST. After an ambiguous failure poll details, never blindly repeat a write.
+            with db:
+                db.execute("UPDATE enrichment SET parse_state='attempted' WHERE id=?",(mid,))
+            counts['parse_requests'] += 1
+            try:
+                job = api.request_parse(mid)
+            except quota:
+                with db:
+                    db.execute('UPDATE enrichment SET parse_state=NULL,request_after=? WHERE id=?',(now+3600,mid))
+                break
+            except HTTPError as e:
+                e.close()
+                with db:
+                    db.execute("UPDATE enrichment SET parse_state='rejected' WHERE id=?",(mid,))
+                if e.code in (401,403):
+                    print('OpenDota parse queue requires permission; stopping submissions for this pass',flush=True)
+                    break
+                continue
+            except (OSError,ValueError):
+                continue
+            with db:
+                db.execute("UPDATE enrichment SET parse_state='submitted',parse_job=? WHERE id=?",(job,mid))
+
+    if args.replays and args.extractor and args.extractor.is_file() and os.access(args.extractor,os.X_OK):
+        extractor = args.extractor.resolve()
+        with extractor.open('rb') as f:
+            key = file_digest(f,'sha256').hexdigest()
+        def local_demo(mid):
+            candidate = args.local_replays/f'{mid}.dem' if args.local_replays else None
+            return candidate if candidate is not None and candidate.is_file() else None
+
+        available = [(row,local_demo(row[0])) for row in candidate_rows()]
+        for (mid,_,_,_,url,_,_,_,old_key,due), local in sorted(available,key=lambda item:item[1] is None):
+            if counts['replays']>=args.replays:
+                break
+            if old_key==key or due>now:
+                continue
+            if local is None and not url:
+                continue
+            counts['replays'] += 1
+            try:
+                with TemporaryDirectory(dir=args.scratch or state,prefix='replay-') as tmp:
+                    scratch = Path(tmp)
+                    if local is None:
+                        replay = scratch/f'{mid}.dem'
+                        download(url,mid,replay)
+                    else:
+                        replay = local.resolve()
+                        if not 0 < replay.stat().st_size <= 512*MIB:
+                            raise ValueError('local replay size limit exceeded')
+                    difficulty, level = run_extractor(extractor,mid,replay,scratch)
+            except (OSError,ValueError,EOFError,subprocess.SubprocessError):
+                with db:
+                    db.execute('UPDATE enrichment SET extract_after=? WHERE id=?',(now+DAY,mid))
+                print(f'Replay {mid}: not available or not yet decoded',flush=True)
+                continue
+            with db:
+                db.execute('UPDATE enrichment SET extract_key=?,difficulty=?,insanity_level=?,extract_after=0 WHERE id=?',
+                           (key,difficulty,level,mid))
+            counts['difficulty_known'] += difficulty is not None
+    print('Enrichment pass:',dict(counts),flush=True)

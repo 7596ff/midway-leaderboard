@@ -1,0 +1,127 @@
+from io import BytesIO
+import bz2
+import json
+import sys
+import shutil
+import subprocess
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+import unittest
+
+import enrich as e
+import midway as m
+
+NOW=m.START+1200
+
+
+def details(mid,parsed,pauses):
+    return {'match_id':mid,'game_mode':19,'lobby_type':12,'duration':950,'radiant_win':True,
+            'od_data':{'has_parsed':parsed},'pauses':pauses,
+            'players':[{'hero_id':i,'player_slot':i} for i in (23,24,25,26)],
+            'replay_url':f'http://replay123.valve.net/570/{mid}_1489.dem.bz2'}
+
+
+def settings(**kw):
+    return SimpleNamespace(**({'details':10,'parse_requests':4,'replays':0,'extractor':None,
+                              'local_replays':None,'scratch':None}|kw))
+
+
+class Fake:
+    def __init__(self): self.posts=[];self.reads=[]
+    def get(self,path):
+        self.reads.append(path)
+        mid=int(path.split('/')[-1]);return details(mid,mid==1,[])
+    def request_parse(self,mid):
+        self.posts.append(mid);return 'test-job'
+
+
+class TestEnrich(unittest.TestCase):
+    def test_pause_absence_is_distinct_from_zero(self):
+        assert e.pause_seconds(details(1,False,[])) is None
+        assert e.pause_seconds(details(1,True,None)) is None
+        assert e.pause_seconds(details(1,True,[]))==0
+        assert e.pause_seconds(details(1,True,[{'time':10,'duration':15},{'time':20,'duration':35}]))==50
+        assert e.pause_seconds(details(1,True,[{'duration':-1}])) is None
+        assert e.pause_seconds(details(1,True,[{'duration':True}])) is None
+
+    def test_replay_origin_and_size(self):
+        url=details(11,True,[])['replay_url']
+        assert e.valve_url(url,11)==url
+        for invalid in (url.replace('valve.net','localhost'),url+'?another=1',
+                        url.replace('http:','file:'),url.replace('.valve.net/','.valve.net:80/'),
+                        url.replace('11_','12_')):
+            self.assertIsNone(e.valve_url(invalid,11))
+        out=BytesIO();e.copy_limited(BytesIO(b'abc'),out,3);assert out.getvalue()==b'abc'
+        with self.assertRaises(ValueError):e.copy_limited(BytesIO(b'abcd'),out,3)
+        with self.assertRaises(ValueError):e.copy_limited(BytesIO(),out,3)
+
+    def test_replay_compression_detection(self):
+        with TemporaryDirectory() as d:
+            p=Path(d);source=p/'download.bz2'
+            replay=b'PBDEMS2\0fake replay'
+            source.write_bytes(bz2.compress(replay));out=p/'bz.dem'
+            e.unpack_replay(source,out);assert out.read_bytes()==replay
+            zstd=shutil.which('zstd')
+            if zstd:
+                source.write_bytes(subprocess.run([zstd,'-q','-c'],input=replay,capture_output=True,check=True).stdout)
+                out=p/'zs.dem';e.unpack_replay(source,out);assert out.read_bytes()==replay
+            source.write_bytes(b'invalid')
+            with self.assertRaises(ValueError):e.unpack_replay(source,p/'invalid.dem')
+
+    def test_difficulty_result_validation(self):
+        assert e.difficulty_result(b'{"difficulty":3}')==('3',None)
+        assert e.difficulty_result(b'{"difficulty":"insanity","insanity_level":6}')==('insanity',6)
+        for raw in (b'{"difficulty":true}',b'{"difficulty":6}',b'{"difficulty":1,"insanity_level":3}'):
+            with self.assertRaises(ValueError):e.difficulty_result(raw)
+
+    def test_budget_then_resume_without_submitting_twice(self):
+        fake=Fake()
+        with TemporaryDirectory() as d, m.archive(Path(d)) as db:
+            top=[(1,950),(2,950),(3,950)]
+            def enrich(now,args=settings()):
+                e.enrich_top(Path(d),db,fake,top,m.cache_match_details,m.Quota,args,now)
+            enrich(NOW,settings(details=2,parse_requests=1));assert fake.posts==[2]
+            enrich(NOW+10);assert fake.posts==[2,3]
+            enrich(NOW+4000);assert fake.posts==[2,3]
+            rows=db.execute('SELECT id,pause_seconds,parse_state,parse_job FROM enrichment ORDER BY id').fetchall()
+            assert rows==[(1,0,None,None),(2,None,'submitted','test-job'),(3,None,'submitted','test-job')]
+            with db:m.save_rows(db,[[1,m.START,950,True,[23,24,25,26]]])
+            m.atomic(Path(d)/'heroes.json',{})
+            m.make_snapshot(Path(d),db,fake,0,published_at='unchanged')
+            snap=json.loads((Path(d)/'matches.json').read_text())
+            assert snap['updated_at']=='unchanged' and snap['matches'][0]['pause_seconds']==0
+            assert 'replay_url' not in snap['matches'][0] and 'parse_job' not in snap['matches'][0]
+
+    def test_extractor_checks_requested_match_id(self):
+        with TemporaryDirectory() as d:
+            p=Path(d); replay=p/'45.dem';replay.write_bytes(b'fixture')
+            executable=p/'extractor'
+            executable.write_text(f"#!{sys.executable}\n" + 'import sys\nassert sys.argv[1:3] == ["--match-id", "45"]\nassert sys.argv[3].endswith("/45.dem")\nprint(\'{"difficulty":3,"insanity_level":null}\')\n')
+            executable.chmod(0o700)
+            assert e.run_extractor(executable,45,replay,p)==('3',None)
+
+    def test_quota_defers_a_rejected_submission(self):
+        class Limited(Fake):
+            def request_parse(self,mid):
+                self.posts.append(mid);raise m.Quota('test throttle')
+        fake=Limited()
+        with TemporaryDirectory() as d,m.archive(Path(d)) as db:
+            for t in (NOW,NOW+100,NOW+3700):
+                e.enrich_top(Path(d),db,fake,[(2,950)],m.cache_match_details,m.Quota,settings(),t)
+            assert fake.posts==[2,2]
+            assert db.execute('SELECT parse_state,request_after FROM enrichment').fetchone()==(None,NOW+7300)
+
+    def test_ambiguous_delivery_never_reposts(self):
+        class Ambiguous(Fake):
+            def request_parse(self,mid):
+                self.posts.append(mid);raise TimeoutError
+        fake=Ambiguous()
+        with TemporaryDirectory() as d,m.archive(Path(d)) as db:
+            for t in (NOW,NOW+4000):
+                e.enrich_top(Path(d),db,fake,[(2,950)],m.cache_match_details,m.Quota,settings(),t)
+            assert fake.posts==[2]
+            assert db.execute('SELECT parse_state FROM enrichment').fetchone()==('attempted',)
+
+
+if __name__=='__main__': unittest.main()

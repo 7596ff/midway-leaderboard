@@ -1,0 +1,8 @@
+[package]
+name = "midway-replay"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+source2-demo = { version = "=0.5.11", default-features = false, features = ["dota"] }

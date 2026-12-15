@@ -14,7 +14,9 @@ import tempfile
 import time
 from urllib.error import HTTPError
 from urllib.parse import urlencode, urlsplit
-from urllib.request import Request, urlopen
+from urllib.request import Request, build_opener
+
+import enrich
 
 START = int(datetime(2026, 12, 3, tzinfo=timezone.utc).timestamp())
 HOUR = 3600
@@ -49,20 +51,22 @@ class OpenDota:
     def __init__(self):
         self.remaining = None
         self.minute = None
+        self.opener = build_opener(enrich.NoRedirect())
 
-    def get(self, path, *, explorer=False):
+    def get(self, path, *, explorer=False, method='GET'):
         now = int(time.time()) // 60
         if now != self.minute:
             self.remaining = None
-        if self.remaining is not None and self.remaining < (10 if explorer else 1):
+        if self.remaining is not None and self.remaining < (10 if explorer or method=='POST' else 1):
             if not explorer:
                 raise Quota('OpenDota minute budget exhausted')
             time.sleep(61 - time.time() % 60)
         self.minute = int(time.time()) // 60
-        req = Request(API + path, headers={'Accept': 'application/json', 'User-Agent': 'midway-leaderboard/1'})
+        req = Request(API + path, data=b'' if method=='POST' else None, method=method,
+                      headers={'Accept': 'application/json', 'User-Agent': 'midway-leaderboard/1'})
         for attempt in range(2):
             try:
-                with urlopen(req, timeout=20) as res:
+                with self.opener.open(req, timeout=20) as res:
                     remain = res.headers.get('X-Rate-Limit-Remaining-Minute')
                     self.remaining = int(remain) if remain and re.fullmatch(r'-?\d+', remain) else None
                     buf = res.read(8_000_001)
@@ -83,6 +87,16 @@ class OpenDota:
         if len(buf) > 8_000_000:
             raise ValueError('Oversized OpenDota response')
         return json.loads(buf)
+
+    def request_parse(self, mid):
+        if type(mid) is not int or mid<=0:
+            raise ValueError('Invalid parse match ID')
+        data = self.get(f'request/{mid}',method='POST')
+        if not isinstance(data,dict) or data.get('error') or data.get('err'):
+            raise ValueError('OpenDota did not confirm parse request')
+        job = data.get('job') or {}
+        job_id = job.get('jobId') if isinstance(job,dict) else None
+        return str(job_id)[:80] if type(job_id) in (int,str) else None
 
     def rows(self, sql):
         data = self.get('explorer?' + urlencode({'sql': sql}), explorer=True)
@@ -122,7 +136,7 @@ def archive(state):
     with (state / 'collect.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         with closing(sqlite3.connect(state / 'archive.sqlite3', timeout=10)) as db:
-            db.executescript(SCHEMA)
+            db.executescript(SCHEMA + enrich.SCHEMA)
             yield db
 
 
@@ -187,7 +201,15 @@ def roster_for(doc, mid, duration):
     return [(p['hero_id'],clean_name(p.get('personaname') or p.get('name'))) for p in players]
 
 
-def make_snapshot(state, db, api, detail_budget):
+def cache_match_details(db, mid, duration, doc, now):
+    pairs=roster_for(doc,mid,duration)
+    with db:
+        db.execute('INSERT OR REPLACE INTO roster VALUES(?,?)',(mid,json.dumps(pairs)))
+    enrich.remember(db,mid,doc,now)
+    return pairs
+
+
+def make_snapshot(state, db, api, detail_budget, *, published_at=None):
     known = json.loads((state/'heroes.json').read_text())
     top = db.execute(f'SELECT id,start,duration,heroes FROM matches WHERE {ARCHIVE_FILTER} ORDER BY duration,id LIMIT 100').fetchall()
     records=[]; loaded=0
@@ -197,16 +219,14 @@ def make_snapshot(state, db, api, detail_budget):
         if pairs is None and loaded<detail_budget:
             loaded+=1
             try:
-                pairs=roster_for(api.get(f'matches/{mid}'),mid,duration)
+                pairs=cache_match_details(db,mid,duration,api.get(f'matches/{mid}'),int(time.time()))
             except Quota:
                 detail_budget=0
             except (OSError, ValueError):
                 pass  # Show hero-only fallback and retry when a detail becomes available.
-            if pairs is not None:
-                with db:
-                    db.execute('INSERT OR REPLACE INTO roster VALUES(?,?)',(mid,json.dumps(pairs)))
         pairs = pairs if pairs is not None else [(i,None) for i in json.loads(heroes)]
-        records.append({'match_id':mid,'duration':duration,'start_time':start,'players':[
+        details=db.execute('SELECT pause_seconds,difficulty,insanity_level FROM enrichment WHERE id=?',(mid,)).fetchone()
+        records.append({'match_id':mid,'duration':duration,'start_time':start,**enrich.snapshot_fields(details),'players':[
             {'hero_id':hid,'hero':known.get(str(hid),{}).get('localized_name') or f'Hero {hid}', 'player':player}
             for hid,player in pairs]})
     windows=[r[0] for r in db.execute('SELECT start FROM windows WHERE done=1 ORDER BY start')]
@@ -216,7 +236,7 @@ def make_snapshot(state, db, api, detail_budget):
     for prev in reversed(windows[:-1]):
         if prev+HOUR!=first: break
         first=prev
-    payload={'updated_at':iso(int(time.time())),'coverage_from':iso(first),'coverage_through':iso(through),
+    payload={'updated_at':published_at or iso(int(time.time())),'coverage_from':iso(first),'coverage_through':iso(through),
              'partial':first!=START or through is None or through < int(time.time())//HOUR*HOUR-HOUR,
              'matches':records}
     atomic(state/'matches.json',payload)
@@ -258,7 +278,17 @@ def sync(state, args):
                 if window is None: break
                 n,done=page_into_window(db,api,window)
                 print('Archived page:',iso(window),n,'complete' if done else 'more',flush=True)
-        make_snapshot(state,db,api,args.details)
+        if args.action=='enrich':
+            top=db.execute(f'SELECT id,duration FROM matches WHERE {ARCHIVE_FILTER} ORDER BY duration,id LIMIT 100').fetchall()
+            enrich.enrich_top(state,db,api,top,cache_match_details,Quota,args,int(time.time()))
+            # Metadata refresh must not make stale match ingestion look fresh.
+            try:
+                published_at=json.loads((state/'matches.json').read_text())['updated_at']
+            except FileNotFoundError:
+                published_at=None
+            make_snapshot(state,db,api,0,published_at=published_at)
+        else:
+            make_snapshot(state,db,api,args.details)
 
 
 def handler(state, preview_site=None):
@@ -299,13 +329,18 @@ def handler(state, preview_site=None):
 def main():
     os.umask(0o077)
     cli=argparse.ArgumentParser(description=__doc__)
-    cli.add_argument('action',choices=('seed','collect','snapshot','serve','preview'))
+    cli.add_argument('action',choices=('seed','collect','snapshot','serve','preview','enrich'))
     cli.add_argument('--state',type=Path,required=True)
     cli.add_argument('--site',type=Path)
     cli.add_argument('--port',type=int,default=8146)
     cli.add_argument('--seed-from',type=lambda d:int(datetime.strptime(d,'%Y-%m-%d').replace(tzinfo=timezone.utc).timestamp()))
     cli.add_argument('--pages',type=int,choices=range(0,25),default=8,metavar='0..24')
     cli.add_argument('--details',type=int,choices=range(0,101),default=30,metavar='0..100')
+    cli.add_argument('--parse-requests',type=int,choices=range(0,9),default=0,metavar='0..8')
+    cli.add_argument('--replays',type=int,choices=range(0,9),default=0,metavar='0..8')
+    cli.add_argument('--extractor',type=Path)
+    cli.add_argument('--local-replays',type=Path)
+    cli.add_argument('--scratch',type=Path)
     args=cli.parse_args()
     if args.seed_from is not None and not START<=args.seed_from<=int(time.time()): cli.error('seed date is outside the event')
     if args.action in ('serve','preview'):

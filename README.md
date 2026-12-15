@@ -34,6 +34,34 @@ Athena's public HTTPS proxy forwards to the loopback API, which exposes only
 token is needed for data updates. Visitors see an explicit fallback warning
 if the live request fails; the fallback is not updated hourly.
 
+## Leaderboard enrichment
+
+Run `private/midway.py enrich` separately from `collect` to enrich only the
+current overall top 100. The user timer runs hourly at :20. It checks at most
+12 match details, submits at most 4 OpenDota parse requests, and runs at most
+3 replay extractions per pass. The live HTTP endpoint only reads the last JSON
+snapshot. Pause time is the sum of parsed OpenDota pause durations, not evidence
+of shopping. `null` is unknown, never zero. Unchecking **Include paused runs**
+keeps only known zero-pause matches. Difficulty filters apply within the same
+100 rows and use only a value verified from a replay.
+
+Existing OpenDota parse data is reused. A parse submission is recorded by match
+ID before posting; after an ambiguous error, later passes check the match
+without submitting it again. The worker reuses local Steam replays or downloads
+only the exact Valve replay URL tied to the match from OpenDota. The worker supports bzip2 and Zstandard transport (`zstd` on `PATH` for
+Zstandard Valve replays). Raw replays are temporary; only difficulty, pause total, and private attempt metadata are kept.
+The SQLite archive, replay URLs, queue state, and raw replay files are not
+served. The hourly collector continues independently.
+
+Build the narrow Rust extractor with
+`cargo build --release --locked --manifest-path private/replay/Cargo.toml`.
+Install `private/replay/target/release/midway-replay` as
+`$HOME/.local/state/midway-leaderboard/bin/midway-replay` (or use the output
+under `CARGO_TARGET_DIR` if set). The timer checks the embedded replay match ID
+before extracting. Without the binary, the OpenDota pause pipeline still works
+but local difficulty extraction is skipped. See `private/replay/README.md`
+for the replay field and normalization evidence.
+
 Hero icon paths come
 from [dotaconstants](https://github.com/odota/dotaconstants); the images are Valve assets,
 not covered by the MIT license for this project's code.

@@ -1,0 +1,8 @@
+[Unit]
+Description=Enrich the current leaderboard hourly, separately from collection
+
+[Timer]
+OnCalendar=*-*-* *:20:00
+
+[Install]
+WantedBy=timers.target

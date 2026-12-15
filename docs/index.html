@@ -6,8 +6,8 @@
   <meta name="theme-color" content="#17202a">
   <meta name="referrer" content="no-referrer">
   <title>Midway of Madness · Top 100</title>
-  <link rel="stylesheet" href="./style.css?v=2">
-  <script type="module" src="./board.js?v=2"></script>
+  <link rel="stylesheet" href="./style.css?v=3">
+  <script type="module" src="./board.js?v=3"></script>
 </head>
 <body>
   <main>
@@ -24,11 +24,26 @@
         <p>Fastest OpenDota wins over 15:00<span id="updated"></span></p>
       </div>
     </header>
+    <div id="filters">
+      <div class="difficulty" role="group" aria-labelledby="difficulty-label">
+        <span id="difficulty-label">Difficulty</span>
+        <label><input type="radio" name="difficulty" value="all" checked><span>All</span></label>
+        <label><input type="radio" name="difficulty" value="1"><span>1</span></label>
+        <label><input type="radio" name="difficulty" value="2"><span>2</span></label>
+        <label><input type="radio" name="difficulty" value="3"><span>3</span></label>
+        <label><input type="radio" name="difficulty" value="4"><span>4</span></label>
+        <label><input type="radio" name="difficulty" value="5"><span>5</span></label>
+        <label><input type="radio" name="difficulty" value="insanity"><span>Insanity</span></label>
+      </div>
+      <label class="pause"><input type="checkbox" id="include-pauses" aria-describedby="pause-help" checked>Include paused runs</label>
+      <span class="legend">∞ Insanity · ? Difficulty unknown · — Pauses unknown</span>
+    </div>
     <p id="notice" role="status" hidden></p>
     <table aria-label="Top 100 Midway of Madness wins, fastest first">
       <thead>
         <tr>
           <th scope="col" aria-sort="ascending">Match time</th>
+          <th scope="col">Paused</th>
           <th scope="col">Heroes</th>
           <th scope="col">Start (ET)</th>
         </tr>
@@ -40,7 +55,8 @@
     </div>
     <footer>
       <p id="coverage"></p>
-      <p>Times link to <a href="https://www.opendota.com/explorer">OpenDota</a>. Match starts use Eastern time. Difficulty and pauses are not verified.</p>
+      <p id="pause-help">Uncheck “Include paused runs” to see only confirmed pause-free wins within the overall top 100.</p>
+      <p>Times link to <a href="https://www.opendota.com/explorer">OpenDota</a>. Match starts use Eastern time.</p>
       <p>Hero icons by Valve · <a href="https://github.com/odota/dotaconstants">OpenDota dotaconstants</a></p>
     </footer>
   </main>
