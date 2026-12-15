@@ -1,6 +1,7 @@
 """Enrich only the current leaderboard; no network or parsing in the public handler."""
 import bz2
 from collections import Counter
+from email.utils import parsedate_to_datetime
 from hashlib import file_digest
 import json
 import os
@@ -8,6 +9,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import time
 from tempfile import TemporaryDirectory
 from urllib.error import HTTPError
 from urllib.request import HTTPRedirectHandler, ProxyHandler, build_opener
@@ -23,6 +25,25 @@ CREATE TABLE IF NOT EXISTS enrichment (
 DAY = 86400
 MIB = 1024 * 1024
 REPLAY_URL = re.compile(r'https?://replay[0-9]{1,5}\.valve\.net/570/([1-9][0-9]{0,18})_([0-9]{1,12})\.dem\.bz2')
+
+
+def retry_delay(value, default):
+    if value.isdecimal() and len(value)<=10:
+        return max(1,int(value))
+    try:
+        return max(1,int(parsedate_to_datetime(value).timestamp()-time.time())+1)
+    except (ValueError,TypeError,OverflowError):
+        return default
+
+
+def blocked_until(db,key):
+    row=db.execute('SELECT value FROM settings WHERE key=?',(key,)).fetchone()
+    return row[0] if row else 0
+
+
+def defer_until(db,key,when):
+    with db:
+        db.execute('INSERT OR REPLACE INTO settings VALUES(?,?)',(key,when))
 
 
 def valve_url(url, mid):
@@ -46,6 +67,8 @@ def pause_seconds(doc):
 
 def remember(db, mid, doc, now):
     parsed = (doc.get('od_data') or {}).get('has_parsed') is True
+    queue = db.execute('SELECT parse_state,request_after FROM enrichment WHERE id=?',(mid,)).fetchone()
+    delay = DAY if parsed else 180 if queue and queue[0] in ('attempted','submitted') and now-queue[1]<900 else 3600
     with db:
         db.execute("""INSERT INTO enrichment(id,od_parsed,pause_seconds,replay_url,lookup_after)
             VALUES(?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET
@@ -53,7 +76,7 @@ def remember(db, mid, doc, now):
             pause_seconds=COALESCE(excluded.pause_seconds,enrichment.pause_seconds),
             replay_url=COALESCE(excluded.replay_url,enrichment.replay_url),
             lookup_after=excluded.lookup_after""",
-            (mid, parsed, pause_seconds(doc), valve_url(doc.get('replay_url'),mid), now+(DAY if parsed else 3600)))
+            (mid, parsed, pause_seconds(doc), valve_url(doc.get('replay_url'),mid), now+delay))
 
 
 def snapshot_fields(row):
@@ -145,6 +168,7 @@ def run_extractor(extractor, mid, replay, scratch):
 
 def enrich_top(state, db, api, top, remember_match, quota, args, now):
     counts = Counter()
+    deadline = time.monotonic()+getattr(args,'pass_seconds',45)
     with db:
         db.executemany('INSERT OR IGNORE INTO enrichment(id) VALUES(?)',((mid,) for mid,_ in top))
 
@@ -156,39 +180,46 @@ def enrich_top(state, db, api, top, remember_match, quota, args, now):
 
     # Check never-visited/oldest-due candidates first so one unreadable row cannot starve new ones.
     eligible = sorted(candidate_rows(),key=lambda r:r[5])
-    rate_limited = False
+    rate_limited = blocked_until(db,'enrich_opendota_after')>now
     for mid,duration,parsed,pause,url,due,*_ in eligible:
-        if counts['details']>=args.details or (parsed and pause is not None and url) or due>now:
+        if rate_limited or counts['details']>=args.details or time.monotonic()>=deadline:
+            break
+        if (parsed and pause is not None and url) or due>now:
             continue
         counts['details'] += 1
         try:
             remember_match(db,mid,duration,api.get(f'matches/{mid}'),now)
-        except quota:
+        except quota as e:
+            defer_until(db,'enrich_opendota_after',now+e.retry_in)
             rate_limited = True
             break
         except (OSError, ValueError):
             with db:
                 db.execute('UPDATE enrichment SET lookup_after=? WHERE id=?',(now+3600,mid))
 
-    if not rate_limited:
+    if not rate_limited and blocked_until(db,'enrich_submit_after')<=now:
         for mid,_,parsed,_,_,_,status,request_after,*_ in candidate_rows():
-            if counts['parse_requests']>=args.parse_requests or parsed != 0 or status is not None or request_after>now:
+            if counts['parse_requests']>=args.parse_requests or time.monotonic()>=deadline:
+                break
+            if parsed != 0 or status is not None or request_after>now:
                 continue
             # Reserve before POST. After an ambiguous failure poll details, never blindly repeat a write.
             with db:
-                db.execute("UPDATE enrichment SET parse_state='attempted' WHERE id=?",(mid,))
+                db.execute("UPDATE enrichment SET parse_state='attempted',request_after=?,lookup_after=MIN(lookup_after,?) WHERE id=?",(now,now+90,mid))
             counts['parse_requests'] += 1
             try:
                 job = api.request_parse(mid)
-            except quota:
+            except quota as e:
                 with db:
-                    db.execute('UPDATE enrichment SET parse_state=NULL,request_after=? WHERE id=?',(now+3600,mid))
+                    db.execute('UPDATE enrichment SET parse_state=NULL,request_after=? WHERE id=?',(now+e.retry_in,mid))
+                defer_until(db,'enrich_opendota_after',now+e.retry_in)
                 break
             except HTTPError as e:
                 e.close()
                 with db:
                     db.execute("UPDATE enrichment SET parse_state='rejected' WHERE id=?",(mid,))
                 if e.code in (401,403):
+                    defer_until(db,'enrich_submit_after',now+DAY)
                     print('OpenDota parse queue requires permission; stopping submissions for this pass',flush=True)
                     break
                 continue
@@ -207,11 +238,11 @@ def enrich_top(state, db, api, top, remember_match, quota, args, now):
 
         available = [(row,local_demo(row[0])) for row in candidate_rows()]
         for (mid,_,_,_,url,_,_,_,old_key,due), local in sorted(available,key=lambda item:item[1] is None):
-            if counts['replays']>=args.replays:
+            if counts['replays']>=args.replays or time.monotonic()>=deadline:
                 break
             if old_key==key or due>now:
                 continue
-            if local is None and not url:
+            if local is None and (not url or blocked_until(db,'enrich_valve_after')>now):
                 continue
             counts['replays'] += 1
             try:
@@ -225,6 +256,16 @@ def enrich_top(state, db, api, top, remember_match, quota, args, now):
                         if not 0 < replay.stat().st_size <= 512*MIB:
                             raise ValueError('local replay size limit exceeded')
                     difficulty, level = run_extractor(extractor,mid,replay,scratch)
+            except HTTPError as e:
+                status, delay = e.code, retry_delay(e.headers.get('Retry-After',''),120)
+                e.close()
+                if status in (429,503):
+                    defer_until(db,'enrich_valve_after',now+delay)
+                else:
+                    with db:
+                        db.execute('UPDATE enrichment SET extract_after=? WHERE id=?',(now+DAY,mid))
+                print(f'Replay {mid}: Valve HTTP {status}',flush=True)
+                continue
             except (OSError,ValueError,EOFError,subprocess.SubprocessError):
                 with db:
                     db.execute('UPDATE enrichment SET extract_after=? WHERE id=?',(now+DAY,mid))
@@ -234,4 +275,6 @@ def enrich_top(state, db, api, top, remember_match, quota, args, now):
                 db.execute('UPDATE enrichment SET extract_key=?,difficulty=?,insanity_level=?,extract_after=0 WHERE id=?',
                            (key,difficulty,level,mid))
             counts['difficulty_known'] += difficulty is not None
-    print('Enrichment pass:',dict(counts),flush=True)
+    if counts:
+        print('Enrichment pass:',dict(counts),flush=True)
+    return bool(counts)

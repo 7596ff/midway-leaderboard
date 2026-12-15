@@ -1,8 +1,9 @@
 [Unit]
-Description=Enrich the current leaderboard hourly, separately from collection
+Description=Enrich the top 100 every minute outside the archive handoff
 
 [Timer]
-OnCalendar=*-*-* *:20:00
+OnCalendar=*-*-* *:02..56:12
+AccuracySec=1s
 
 [Install]
 WantedBy=timers.target

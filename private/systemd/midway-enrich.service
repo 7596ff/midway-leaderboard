@@ -7,11 +7,11 @@ WorkingDirectory=%h/midway-leaderboard/private
 Environment=PATH=/run/current-system/sw/bin
 RuntimeDirectory=midway-enrichment
 RuntimeDirectoryMode=0700
-ExecStart=%h/midway-leaderboard/private/python/bin/python3 %h/midway-leaderboard/private/midway.py enrich --state %S/midway-leaderboard --details 12 --parse-requests 4 --replays 3 --extractor %S/midway-leaderboard/bin/midway-replay --local-replays "%h/.local/share/Steam/steamapps/common/dota 2 beta/game/dota/replays" --scratch %t/midway-enrichment
+ExecStart=%h/midway-leaderboard/private/python/bin/python3 %h/midway-leaderboard/private/midway.py enrich --state %S/midway-leaderboard --details 30 --parse-requests 6 --replays 8 --pass-seconds 42 --extractor %S/midway-leaderboard/bin/midway-replay --local-replays "%h/.local/share/Steam/steamapps/common/dota 2 beta/game/dota/replays" --scratch %t/midway-enrichment
 UMask=0077
 NoNewPrivileges=true
 Nice=8
 MemoryMax=768M
 TasksMax=24
 LimitFSIZE=600M
-TimeoutStartSec=660
+TimeoutStartSec=120

@@ -44,11 +44,23 @@ def atomic(path, data):
 
 
 class Quota(Exception):
+    def __init__(self,message,retry_in=60):
+        super().__init__(message)
+        self.retry_in=retry_in
+
+
+class ArchiveBusy(Exception):
     pass
 
 
+def limit_header(value):
+    return int(value) if value and re.fullmatch(r'-?[0-9]{1,10}',value) else None
+
+
 class OpenDota:
-    def __init__(self):
+    def __init__(self, *, daily_reserve=0):
+        self.daily_reserve = daily_reserve
+        self.remaining_day = None
         self.remaining = None
         self.minute = None
         self.opener = build_opener(enrich.NoRedirect())
@@ -57,9 +69,12 @@ class OpenDota:
         now = int(time.time()) // 60
         if now != self.minute:
             self.remaining = None
-        if self.remaining is not None and self.remaining < (10 if explorer or method=='POST' else 1):
+        cost=10 if explorer or method=='POST' else 1
+        if self.daily_reserve and self.remaining_day is not None and self.remaining_day-cost<self.daily_reserve:
+            raise Quota('Leaving OpenDota daily quota for the archive',1800)
+        if self.remaining is not None and self.remaining < cost:
             if not explorer:
-                raise Quota('OpenDota minute budget exhausted')
+                raise Quota('OpenDota minute budget exhausted',61-int(time.time())%60)
             time.sleep(61 - time.time() % 60)
         self.minute = int(time.time()) // 60
         req = Request(API + path, data=b'' if method=='POST' else None, method=method,
@@ -67,21 +82,20 @@ class OpenDota:
         for attempt in range(2):
             try:
                 with self.opener.open(req, timeout=20) as res:
-                    remain = res.headers.get('X-Rate-Limit-Remaining-Minute')
-                    self.remaining = int(remain) if remain and re.fullmatch(r'-?\d+', remain) else None
+                    self.remaining = limit_header(res.headers.get('X-Rate-Limit-Remaining-Minute'))
+                    self.remaining_day = limit_header(res.headers.get('X-Rate-Limit-Remaining-Day'))
                     buf = res.read(8_000_001)
                 break
             except HTTPError as e:
                 if e.code != 429:
                     raise
                 raw_delay = e.headers.get('Retry-After', '')
-                daily = e.headers.get('X-Rate-Limit-Remaining-Day', '')
+                daily = limit_header(e.headers.get('X-Rate-Limit-Remaining-Day'))
                 e.close()
-                if attempt or not explorer or (re.fullmatch(r'-?\d+', daily) and int(daily) < 10):
-                    raise Quota('OpenDota quota exhausted; keeping last snapshot') from None
-                delay = int(raw_delay) if raw_delay.isdecimal() else 65
-                if delay > 120:
-                    raise Quota('OpenDota asked for a longer backoff; keeping last snapshot') from None
+                daily_exhausted = daily is not None and daily < cost
+                delay = enrich.retry_delay(raw_delay, 1800 if daily_exhausted else 65)
+                if attempt or not explorer or daily_exhausted or delay>120:
+                    raise Quota('OpenDota quota exhausted; keeping last snapshot',delay) from None
                 time.sleep(max(1, delay))
                 self.minute = int(time.time()) // 60
         if len(buf) > 8_000_000:
@@ -134,7 +148,10 @@ CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,value INTEGER NOT NULL)
 def archive(state):
     state.mkdir(mode=0o700, parents=True, exist_ok=True)
     with (state / 'collect.lock').open('a') as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise ArchiveBusy('another archive operation is active') from None
         with closing(sqlite3.connect(state / 'archive.sqlite3', timeout=10)) as db:
             db.executescript(SCHEMA + enrich.SCHEMA)
             yield db
@@ -244,7 +261,7 @@ def make_snapshot(state, db, api, detail_budget, *, published_at=None):
 
 
 def sync(state, args):
-    api=OpenDota()
+    api=OpenDota(daily_reserve=240 if args.action=='enrich' else 0)
     with archive(state) as db:
         if not (state/'heroes.json').exists():
             atomic(state/'heroes.json',api.get('constants/heroes'))
@@ -280,7 +297,8 @@ def sync(state, args):
                 print('Archived page:',iso(window),n,'complete' if done else 'more',flush=True)
         if args.action=='enrich':
             top=db.execute(f'SELECT id,duration FROM matches WHERE {ARCHIVE_FILTER} ORDER BY duration,id LIMIT 100').fetchall()
-            enrich.enrich_top(state,db,api,top,cache_match_details,Quota,args,int(time.time()))
+            if not enrich.enrich_top(state,db,api,top,cache_match_details,Quota,args,int(time.time())):
+                return
             # Metadata refresh must not make stale match ingestion look fresh.
             try:
                 published_at=json.loads((state/'matches.json').read_text())['updated_at']
@@ -341,6 +359,7 @@ def main():
     cli.add_argument('--extractor',type=Path)
     cli.add_argument('--local-replays',type=Path)
     cli.add_argument('--scratch',type=Path)
+    cli.add_argument('--pass-seconds',type=int,choices=range(1,121),default=45,metavar='1..120')
     args=cli.parse_args()
     if args.seed_from is not None and not START<=args.seed_from<=int(time.time()): cli.error('seed date is outside the event')
     if args.action in ('serve','preview'):
@@ -352,6 +371,8 @@ def main():
     else:
         try:
             sync(args.state,args)
+        except ArchiveBusy as e:
+            cli.exit(0 if args.action=='enrich' else 1,f'{e}\n')
         except Quota as e:
             cli.exit(1,f'{e}\n')
 

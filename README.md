@@ -37,9 +37,13 @@ if the live request fails; the fallback is not updated hourly.
 ## Leaderboard enrichment
 
 Run `private/midway.py enrich` separately from `collect` to enrich only the
-current overall top 100. The user timer runs hourly at :20. It checks at most
-12 match details, submits at most 4 OpenDota parse requests, and runs at most
-3 replay extractions per pass. The live HTTP endpoint only reads the last JSON
+current overall top 100. The user timer runs once a minute except around the
+hourly archive handoff, and skips the pass if collection holds the writer lock.
+It checks up to 30 details, submits up to 6 parse requests, and processes up to 8
+replays serially per pass. OpenDota's reported minute budget (10 units per parse
+request) controls throughput; enrichment reserves 240 units of daily headroom
+for collection. Both providers' retry delays are persisted. The live HTTP
+endpoint only reads the last JSON
 snapshot. Pause time is the sum of parsed OpenDota pause durations, not evidence
 of shopping. `null` is unknown, never zero. Unchecking **Include paused runs**
 keeps only known zero-pause matches. Difficulty filters apply within the same

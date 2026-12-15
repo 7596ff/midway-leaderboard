@@ -107,10 +107,38 @@ class TestEnrich(unittest.TestCase):
                 self.posts.append(mid);raise m.Quota('test throttle')
         fake=Limited()
         with TemporaryDirectory() as d,m.archive(Path(d)) as db:
-            for t in (NOW,NOW+100,NOW+3700):
+            for t in (NOW,NOW+30,NOW+70):
                 e.enrich_top(Path(d),db,fake,[(2,950)],m.cache_match_details,m.Quota,settings(),t)
             assert fake.posts==[2,2]
-            assert db.execute('SELECT parse_state,request_after FROM enrichment').fetchone()==(None,NOW+7300)
+            assert db.execute('SELECT parse_state,request_after FROM enrichment').fetchone()==(None,NOW+130)
+
+    def test_detail_backoff_applies_to_the_whole_queue(self):
+        class Limited(Fake):
+            def get(self,path):
+                self.reads.append(path);raise m.Quota('test throttle',150)
+        fake=Limited()
+        with TemporaryDirectory() as d,m.archive(Path(d)) as db:
+            for t in (NOW,NOW+120,NOW+151):
+                e.enrich_top(Path(d),db,fake,[(1,950),(2,950)],m.cache_match_details,m.Quota,settings(),t)
+            assert fake.reads==['matches/1','matches/1']
+            assert fake.posts==[]
+            assert e.blocked_until(db,'enrich_opendota_after')==NOW+301
+
+    def test_opendota_skips_requests_when_quota_headers_leave_no_room(self):
+        import time
+        api=m.OpenDota(daily_reserve=240)
+        api.minute=int(time.time())//60
+        api.remaining=9
+        with self.assertRaises(m.Quota):api.request_parse(2)
+        api.remaining=60
+        api.remaining_day=245
+        with self.assertRaises(m.Quota) as blocked:api.request_parse(2)
+        assert blocked.exception.retry_in==1800
+
+    def test_archive_lock_is_nonblocking(self):
+        with TemporaryDirectory() as d,m.archive(Path(d)):
+            with self.assertRaises(m.ArchiveBusy),m.archive(Path(d)):
+                self.fail('second writer got the archive lock')
 
     def test_ambiguous_delivery_never_reposts(self):
         class Ambiguous(Fake):
