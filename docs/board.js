@@ -1,6 +1,5 @@
 import { icons } from "./icons.js";
 
-const search = document.querySelector("input");
 const status = document.querySelector("#status");
 const body = document.querySelector("tbody");
 const eastern = new Intl.DateTimeFormat("en-US", {
@@ -45,7 +44,6 @@ function matchRow(match) {
   link.textContent = clock(match.duration);
   row.insertCell().append(link);
 
-  const fields = [match.match_id];
   const roster = document.createElement("ul");
   roster.className = "heroes";
   for (const { hero_id, hero, player } of match.players) {
@@ -56,7 +54,6 @@ function matchRow(match) {
     item.title = `${hero} · ${name.textContent}`;
     item.append(heroIcon(hero_id, hero), name);
     roster.append(item);
-    fields.push(hero, name.textContent);
   }
   row.insertCell().append(roster);
 
@@ -66,25 +63,16 @@ function matchRow(match) {
   time.title = start.toUTCString();
   time.textContent = stamp(start);
   row.insertCell().append(time);
-  return { row, fields: fields.join(" ").toLowerCase() };
+  return row;
 }
 
 function render(rows) {
-  const query = search.value.trim().toLowerCase();
-  const visible = rows.filter(({ fields }) => fields.includes(query));
-  body.replaceChildren(...visible.map(({ row }) => row));
-  document.querySelector("#count").textContent = query
-    ? `${visible.length} of ${rows.length}`
-    : `${rows.length} ${rows.length === 1 ? "run" : "runs"}`;
-  status.hidden = visible.length > 0;
-  if (!visible.length) {
-    status.textContent = rows.length ? "No matching runs." : "No qualifying wins yet.";
-  } else {
-    status.textContent = "";
-  }
+  body.replaceChildren(...rows);
+  status.hidden = rows.length > 0;
+  status.textContent = rows.length ? "" : "No qualifying wins yet.";
 }
 
-function showCoverage(data, partial, fallback) {
+function showCoverage(data, fallback) {
   const updated = new Date(data.updated_at);
   document.querySelector("#updated").textContent = `Updated ${stamp(updated)} ET`;
   const from = data.coverage_from && stamp(new Date(data.coverage_from));
@@ -98,7 +86,6 @@ function showCoverage(data, partial, fallback) {
   function refreshNotice() {
     const warnings = [];
     if (fallback) warnings.push("Live data is unavailable. Showing the last published snapshot.");
-    if (partial) warnings.push("Partial coverage. Some runs may be missing.");
     if (Date.now() - updated > 2 * 60 * 60 * 1000) {
       warnings.push("This snapshot is over two hours old. Reload to check for updates.");
     }
@@ -147,9 +134,7 @@ async function load() {
     }
     const matches = data.matches.filter(usable);
     const rows = matches.slice(0, 100).map(matchRow);
-    showCoverage(data, data.partial || matches.length !== data.matches.length, fallback);
-    search.disabled = !rows.length;
-    search.addEventListener("input", () => render(rows));
+    showCoverage(data, fallback);
     render(rows);
   } catch {
     status.textContent = "Could not load the leaderboard. Reload to try again.";
