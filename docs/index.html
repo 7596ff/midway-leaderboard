@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#17202a">
+  <meta name="referrer" content="no-referrer">
+  <title>Midway of Madness · Top 100</title>
+  <link rel="stylesheet" href="./style.css">
+  <script type="module" src="./board.js"></script>
+</head>
+<body>
+  <main>
+    <header>
+      <div>
+        <h1>
+          <svg aria-hidden="true" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2">
+            <circle cx="12" cy="13.5" r="8.5"/>
+            <path d="M12 5V2M8 2h8M18 7l2.5-2.5M12 13.5l4-4"/>
+            <circle cx="12" cy="13.5" r="1"/>
+          </svg>
+          Midway of Madness <span>Top 100</span>
+        </h1>
+        <p>Fastest OpenDota wins over 15:00<span id="updated"></span></p>
+      </div>
+      <div class="tools">
+        <span id="count" role="status"></span>
+        <label>
+          <svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5">
+            <circle cx="6.5" cy="6.5" r="5"/><path d="m10 10 4 4"/>
+          </svg>
+          <input type="search" disabled aria-label="Find a hero, player or match ID" placeholder="Hero, player or match ID" autocomplete="off" spellcheck="false">
+        </label>
+      </div>
+    </header>
+    <p id="notice" role="status" hidden></p>
+    <table aria-label="Top 100 Midway of Madness wins, fastest first">
+      <thead>
+        <tr>
+          <th scope="col" aria-sort="ascending">Match time</th>
+          <th scope="col">Heroes</th>
+          <th scope="col">Start (ET)</th>
+        </tr>
+      </thead>
+      <tbody></tbody>
+    </table>
+    <div id="status" role="status">
+      <noscript>Enable JavaScript to load the leaderboard.</noscript>
+    </div>
+    <footer>
+      <p id="coverage"></p>
+      <p>Times link to <a href="https://www.opendota.com/explorer">OpenDota</a>. Match starts use Eastern time. Difficulty and pauses are not verified.</p>
+      <p>Hero icons by Valve · <a href="https://github.com/odota/dotaconstants">OpenDota dotaconstants</a></p>
+    </footer>
+  </main>
+</body>
+</html>

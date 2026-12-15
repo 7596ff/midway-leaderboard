@@ -1,0 +1,7 @@
+__pycache__/
+*.py[cod]
+*.sqlite3*
+.env*
+/private/python
+/private/preview-state/
+/docs/.partial

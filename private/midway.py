@@ -1,0 +1,307 @@
+#!/usr/bin/env python3
+'''Private OpenDota archive. Only a minimal leaderboard snapshot leaves it.'''
+import argparse
+from contextlib import closing, contextmanager
+from datetime import datetime, timezone
+import fcntl
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer, HTTPServer
+import json
+import os
+from pathlib import Path
+import re
+import sqlite3
+import tempfile
+import time
+from urllib.error import HTTPError
+from urllib.parse import urlencode, urlsplit
+from urllib.request import Request, urlopen
+
+START = int(datetime(2026, 12, 3, tzinfo=timezone.utc).timestamp())
+HOUR = 3600
+PAGE = 20000
+API = 'https://api.opendota.com/api/'
+EVENT = 'game_mode=19 AND lobby_type=12'
+COLUMNS = 'match_id,start_time,duration,radiant_win,radiant_team'
+ARCHIVE_FILTER = 'won=1 AND duration>900'
+
+
+def iso(t):
+    return datetime.fromtimestamp(t, timezone.utc).isoformat(timespec='seconds') if t is not None else None
+
+
+def atomic(path, data):
+    path = Path(path)
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
+        temp = Path(f.name)
+        try:
+            f.write(json.dumps(data, ensure_ascii=False, separators=(',', ':')).encode() + b'\n')
+            f.close()
+            os.replace(temp, path)
+        finally:
+            temp.unlink(missing_ok=True)
+
+
+class Quota(Exception):
+    pass
+
+
+class OpenDota:
+    def __init__(self):
+        self.remaining = None
+        self.minute = None
+
+    def get(self, path, *, explorer=False):
+        now = int(time.time()) // 60
+        if now != self.minute:
+            self.remaining = None
+        if self.remaining is not None and self.remaining < (10 if explorer else 1):
+            if not explorer:
+                raise Quota('OpenDota minute budget exhausted')
+            time.sleep(61 - time.time() % 60)
+        self.minute = int(time.time()) // 60
+        req = Request(API + path, headers={'Accept': 'application/json', 'User-Agent': 'midway-leaderboard/1'})
+        try:
+            with urlopen(req, timeout=20) as res:
+                remain = res.headers.get('X-Rate-Limit-Remaining-Minute')
+                self.remaining = int(remain) if remain and re.fullmatch(r'-?\d+', remain) else None
+                buf = res.read(8_000_001)
+        except HTTPError as e:
+            if e.code == 429:
+                raise Quota('OpenDota quota exhausted') from None
+            raise
+        if len(buf) > 8_000_000:
+            raise ValueError('Oversized OpenDota response')
+        return json.loads(buf)
+
+    def rows(self, sql):
+        data = self.get('explorer?' + urlencode({'sql': sql}), explorer=True)
+        if data.get('err') or not isinstance(data.get('rows'), list):
+            raise ValueError('OpenDota Explorer query failed')
+        return data['rows']
+
+    def page(self, lo, hi, last_t, last_id):
+        rows = self.rows(f'''SELECT json_agg(json_build_array({COLUMNS}) ORDER BY start_time,match_id) AS batch
+          FROM (SELECT {COLUMNS} FROM public_matches
+          WHERE start_time>={lo} AND start_time<{hi} AND {EVENT}
+          AND (start_time,match_id)>({last_t},{last_id})
+          ORDER BY start_time,match_id LIMIT {PAGE}) AS page''')
+        return rows[0]['batch'] or []
+
+    def leaders(self, lo, hi):
+        return self.rows(f'''SELECT {COLUMNS} FROM public_matches
+          WHERE start_time>={lo} AND start_time<{hi} AND {EVENT} AND radiant_win IS TRUE AND duration>900
+          ORDER BY duration,match_id LIMIT 100''')
+
+
+SCHEMA = '''
+PRAGMA journal_mode=WAL;
+CREATE TABLE IF NOT EXISTS matches(
+ id INTEGER PRIMARY KEY,start INTEGER NOT NULL,duration INTEGER,won INTEGER,heroes TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS fastest ON matches(duration,id) WHERE won=1 AND duration>900;
+CREATE TABLE IF NOT EXISTS windows(
+ start INTEGER PRIMARY KEY,last_t INTEGER NOT NULL,last_id INTEGER NOT NULL,done INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS roster(id INTEGER PRIMARY KEY,players TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,value INTEGER NOT NULL);
+'''
+
+
+@contextmanager
+def archive(state):
+    state.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with (state / 'collect.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with closing(sqlite3.connect(state / 'archive.sqlite3', timeout=10)) as db:
+            db.executescript(SCHEMA)
+            yield db
+
+
+def save_rows(db, items):
+    records = []
+    for mid, start, duration, win, heroes in items:
+        if type(mid) is not int or mid <= 0 or type(start) is not int or start < START:
+            raise ValueError('Invalid match identity')
+        if duration is not None and (type(duration) is not int or duration < 0):
+            raise ValueError('Invalid duration')
+        if win is not None and type(win) is not bool:
+            raise ValueError('Invalid match result')
+        if heroes is not None and (not isinstance(heroes, list) or len(heroes)>10 or any(type(h) is not int for h in heroes)):
+            raise ValueError('Invalid hero array')
+        records.append((mid,start,duration,win,json.dumps(heroes or [],separators=(',', ':'))))
+    db.executemany('''INSERT INTO matches VALUES(?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET
+                   start=excluded.start,duration=excluded.duration,won=excluded.won,heroes=excluded.heroes''',records)
+
+
+def page_into_window(db, api, lo):
+    current = db.execute('SELECT last_t,last_id,done FROM windows WHERE start=?',(lo,)).fetchone()
+    t,mid,done = current or (lo-1,0,0)
+    if done:
+        return 0, True
+    rows = api.page(lo,lo+HOUR,t,mid)
+    cursor = (t,mid)
+    for row in rows:
+        key = (row[1],row[0])
+        if not lo <= key[0] < lo+HOUR or key <= cursor:
+            raise ValueError('Nonmonotonic OpenDota page')
+        cursor = key
+    done = len(rows) < PAGE
+    with db:
+        save_rows(db,rows)
+        db.execute('INSERT OR REPLACE INTO windows VALUES(?,?,?,?)',(lo,*cursor,done))
+    return len(rows), done
+
+
+def choose_window(db, anchor, through):
+    # Prefer incoming hours, then move backward from the first completed hour.
+    for lo in range(anchor,through,HOUR):
+        record=db.execute('SELECT done FROM windows WHERE start=?',(lo,)).fetchone()
+        if not record or not record[0]:
+            return lo
+    for lo in range(anchor-HOUR,START-1,-HOUR):
+        record=db.execute('SELECT done FROM windows WHERE start=?',(lo,)).fetchone()
+        if not record or not record[0]:
+            return lo
+    return None
+
+
+def clean_name(s):
+    return s[:100] if isinstance(s,str) and s else None
+
+
+def roster_for(doc, mid, duration):
+    if (doc.get('match_id'), doc.get('game_mode'), doc.get('lobby_type'), doc.get('duration'), doc.get('radiant_win')) != (mid,19,12,duration,True):
+        raise ValueError('Match detail differs from Explorer')
+    players = sorted(doc.get('players',[]), key=lambda p:p.get('player_slot',255))
+    if len(players) != 4 or any(type(p.get('hero_id')) is not int for p in players):
+        raise ValueError('Not a four-player event record')
+    return [(p['hero_id'],clean_name(p.get('personaname') or p.get('name'))) for p in players]
+
+
+def make_snapshot(state, db, api, detail_budget):
+    known = json.loads((state/'heroes.json').read_text())
+    top = db.execute(f'SELECT id,start,duration,heroes FROM matches WHERE {ARCHIVE_FILTER} ORDER BY duration,id LIMIT 100').fetchall()
+    records=[]; loaded=0
+    for mid,start,duration,heroes in top:
+        row=db.execute('SELECT players FROM roster WHERE id=?',(mid,)).fetchone()
+        pairs=json.loads(row[0]) if row else None
+        if pairs is None and loaded<detail_budget:
+            loaded+=1
+            try:
+                pairs=roster_for(api.get(f'matches/{mid}'),mid,duration)
+            except Quota:
+                detail_budget=0
+            except (OSError, ValueError):
+                pass  # Show hero-only fallback and retry when a detail becomes available.
+            if pairs is not None:
+                with db:
+                    db.execute('INSERT OR REPLACE INTO roster VALUES(?,?)',(mid,json.dumps(pairs)))
+        pairs = pairs if pairs is not None else [(i,None) for i in json.loads(heroes)]
+        records.append({'match_id':mid,'duration':duration,'start_time':start,'players':[
+            {'hero_id':hid,'hero':known.get(str(hid),{}).get('localized_name') or f'Hero {hid}', 'player':player}
+            for hid,player in pairs]})
+    windows=[r[0] for r in db.execute('SELECT start FROM windows WHERE done=1 ORDER BY start')]
+    through=(windows[-1]+HOUR) if windows else None
+    # Only report a continuous range, even if an operator made a separate historical probe.
+    first=windows[-1] if windows else None
+    for prev in reversed(windows[:-1]):
+        if prev+HOUR!=first: break
+        first=prev
+    payload={'updated_at':iso(int(time.time())),'coverage_from':iso(first),'coverage_through':iso(through),
+             'partial':first!=START or through is None or through < int(time.time())//HOUR*HOUR-HOUR,
+             'matches':records}
+    atomic(state/'matches.json',payload)
+    print(f'{len(records)} leaderboard rows; {loaded} match details attempted; archive from {payload["coverage_from"]}',flush=True)
+
+
+def sync(state, args):
+    api=OpenDota()
+    with archive(state) as db:
+        if not (state/'heroes.json').exists():
+            atomic(state/'heroes.json',api.get('constants/heroes'))
+        if args.action=='seed':
+            # Fast provisional leaderboard, not evidence that the match archive is complete.
+            now=int(time.time())
+            for lo in range(args.seed_from or START,now,86400):
+                for begin,end in ((lo,min(lo+86400,now)),):
+                    try:
+                        rows=api.leaders(begin,end)
+                    except HTTPError as e:
+                        if e.code!=400: raise
+                        split=(begin+end)//2
+                        rows=api.leaders(begin,split)+api.leaders(split,end)
+                    with db:
+                        save_rows(db,([r[k] for k in COLUMNS.split(',')] for r in rows))
+                    print('Seed leaderboard:',iso(begin),len(rows),flush=True)
+        elif args.action=='collect':
+            now=int(time.time())
+            # Delay archival long enough that most games starting in a window have finished.
+            through=now//HOUR*HOUR-HOUR
+            with db:
+                db.execute("INSERT OR IGNORE INTO settings VALUES('anchor',?)",(max(START,through-HOUR),))
+            anchor=db.execute("SELECT value FROM settings WHERE key='anchor'").fetchone()[0]
+            # Recent winners reach the board before their hour is ready to be archived.
+            rows=api.leaders(max(START,now-2*HOUR),now)
+            with db:
+                save_rows(db,([r[k] for k in COLUMNS.split(',')] for r in rows))
+            for _ in range(args.pages):
+                window=choose_window(db,anchor,through)
+                if window is None: break
+                n,done=page_into_window(db,api,window)
+                print('Archived page:',iso(window),n,'complete' if done else 'more',flush=True)
+        make_snapshot(state,db,api,args.details)
+
+
+def handler(state, preview_site=None):
+    class APIHandler(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+        def do_GET(self):
+            if self.path!='/matches.json':
+                if preview_site is not None and re.fullmatch(r'/(?:[A-Za-z0-9_-]+/)*(?:[A-Za-z0-9_-]+\.[A-Za-z0-9]+)?',urlsplit(self.path).path):
+                    # The test serves the explicitly chosen site tree, never the state directory.
+                    rel=urlsplit(self.path).path.lstrip('/') or 'index.html'
+                    target=(preview_site/rel).resolve()
+                    if target.is_relative_to(preview_site) and target.is_file():
+                        import mimetypes
+                        self.respond(target.read_bytes(),mimetypes.guess_type(target)[0] or 'application/octet-stream')
+                        return
+                self.send_error(404);return
+            try:
+                data=(state/'matches.json').read_bytes()
+            except FileNotFoundError:
+                self.send_error(503,'Snapshot not ready');return
+            self.respond(data,'application/json; charset=utf-8')
+        def respond(self,data,mime):
+            self.send_response(200)
+            self.send_header('Content-Type',mime)
+            self.send_header('Content-Length',str(len(data)))
+            self.send_header('Cache-Control','no-cache')
+            self.send_header('X-Content-Type-Options','nosniff')
+            self.end_headers()
+            self.wfile.write(data)
+    return APIHandler
+
+
+def main():
+    os.umask(0o077)
+    cli=argparse.ArgumentParser(description=__doc__)
+    cli.add_argument('action',choices=('seed','collect','snapshot','serve','preview'))
+    cli.add_argument('--state',type=Path,required=True)
+    cli.add_argument('--site',type=Path)
+    cli.add_argument('--port',type=int,default=8146)
+    cli.add_argument('--seed-from',type=lambda d:int(datetime.strptime(d,'%Y-%m-%d').replace(tzinfo=timezone.utc).timestamp()))
+    cli.add_argument('--pages',type=int,choices=range(0,25),default=12,metavar='0..24')
+    cli.add_argument('--details',type=int,choices=range(0,101),default=30,metavar='0..100')
+    args=cli.parse_args()
+    if args.seed_from is not None and not START<=args.seed_from<=int(time.time()): cli.error('seed date is outside the event')
+    if args.action in ('serve','preview'):
+        if args.action=='preview' and args.site is None: cli.error('preview requires --site')
+        with ThreadingHTTPServer(('127.0.0.1',args.port),handler(args.state,args.site.resolve() if args.action=='preview' else None)) as server:
+            server.timeout=10
+            print(f'Listening on 127.0.0.1:{args.port}',flush=True)
+            server.serve_forever()
+    else:
+        sync(args.state,args)
+
+
+if __name__=='__main__':
+    main()

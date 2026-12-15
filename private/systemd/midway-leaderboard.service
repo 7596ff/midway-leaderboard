@@ -1,0 +1,13 @@
+[Unit]
+Description=Midway of Madness leaderboard (loopback only)
+
+[Service]
+Type=simple
+WorkingDirectory=%h/midway-leaderboard/private
+ExecStart=%h/midway-leaderboard/private/python/bin/python3 %h/midway-leaderboard/private/midway.py serve --state %S/midway-leaderboard --port 8146
+UMask=0077
+NoNewPrivileges=true
+Restart=on-failure
+
+[Install]
+WantedBy=default.target

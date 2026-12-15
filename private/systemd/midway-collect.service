@@ -1,0 +1,10 @@
+[Unit]
+Description=Collect Midway of Madness matches from OpenDota
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/midway-leaderboard/private
+ExecStart=%h/midway-leaderboard/private/python/bin/python3 %h/midway-leaderboard/private/midway.py collect --state %S/midway-leaderboard --pages 12 --details 35
+UMask=0077
+NoNewPrivileges=true
+TimeoutStartSec=900
