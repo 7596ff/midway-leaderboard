@@ -51,9 +51,12 @@ never zero. Unchecking **Include paused runs**
 keeps only known zero-pause matches. Difficulty filters apply within the same
 100 rows and use only a value verified from a replay.
 
-Existing OpenDota parse data is reused. A parse submission is recorded by match
-ID before posting; after an ambiguous error, later passes check the match
-without submitting it again. The worker reuses local Steam replays or downloads
+Existing OpenDota parse data is reused. Unavailable replays get at most three
+attempts, with waits of at least two and ten minutes. Before re-requesting an
+OpenDota parse, the worker checks fresh match details and verifies that the
+previous known job is no longer queued. An ambiguous submission without a
+trusted job ID is polled, not reposted. Provider throttling defers work without
+using a retry. The worker reuses local Steam replays or downloads
 only the exact Valve replay URL tied to the match from OpenDota. The worker supports bzip2 and Zstandard transport (`zstd` on `PATH` for
 Zstandard Valve replays). Raw replays are temporary; only difficulty, pause total, and private attempt metadata are kept.
 The SQLite archive, replay URLs, queue state, and raw replay files are not

@@ -110,7 +110,19 @@ class OpenDota:
             raise ValueError('OpenDota did not confirm parse request')
         job = data.get('job') or {}
         job_id = job.get('jobId') if isinstance(job,dict) else None
-        return str(job_id)[:80] if type(job_id) in (int,str) else None
+        if type(job_id) not in (int,str) or not re.fullmatch(r'[1-9][0-9]{0,18}',str(job_id)):
+            raise ValueError('OpenDota did not return a job ID')
+        return str(job_id)
+
+    def parse_job_pending(self, job):
+        if not isinstance(job,str) or not re.fullmatch(r'[1-9][0-9]{0,18}',job):
+            raise ValueError('Invalid parse job ID')
+        data=self.get(f'request/{job}')
+        if data is None:
+            return False
+        if not isinstance(data,dict) or str(data.get('jobId'))!=job:
+            raise ValueError('Unexpected OpenDota job response')
+        return True
 
     def rows(self, sql):
         data = self.get('explorer?' + urlencode({'sql': sql}), explorer=True)

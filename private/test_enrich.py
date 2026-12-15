@@ -139,7 +139,56 @@ class TestEnrich(unittest.TestCase):
             for t in (NOW,NOW+30,NOW+70):
                 e.enrich_top(Path(d),db,fake,[(2,950)],m.cache_match_details,m.Quota,settings(),t)
             assert fake.posts==[2,2]
-            assert db.execute('SELECT parse_state,request_after FROM enrichment').fetchone()==(None,NOW+130)
+            assert db.execute('SELECT parse_state,request_after FROM enrichment').fetchone()==(None,0)
+            assert db.execute('SELECT attempts,next_at FROM parse_retry').fetchone()==(0,NOW+130)
+
+    def test_queue_pending_never_duplicates_and_expired_is_retried_only_three_times(self):
+        class Delayed(Fake):
+            def __init__(self):
+                super().__init__(); self.pending=False; self.status=[]
+            def get(self,path):
+                self.reads.append(path); return details(2,False,None)|{'replay_url':None}
+            def request_parse(self,mid):
+                self.posts.append(mid); return str(len(self.posts))
+            def parse_job_pending(self,job):
+                self.status.append(job); return self.pending
+        fake=Delayed()
+        with TemporaryDirectory() as d,m.archive(Path(d)) as db:
+            def check(t):e.enrich_top(Path(d),db,fake,[(2,950)],m.cache_match_details,m.Quota,settings(),NOW+t)
+            check(0);check(60)
+            assert fake.posts==[2] and not fake.status
+            fake.pending=True;check(121)
+            assert fake.posts==[2] and fake.status==['1']
+            fake.pending=False;check(200);check(241);check(800);check(841);check(5000)
+            assert fake.posts==[2,2,2] and fake.status==['1','1','2']
+            assert db.execute('SELECT attempts FROM parse_retry').fetchone()==(3,)
+
+    def test_completed_match_is_consumed_before_any_queue_retry(self):
+        class Completed(Fake):
+            def get(self,path):
+                return details(2,bool(self.posts),[] if self.posts else None)|{'replay_url':None}
+        fake=Completed()
+        with TemporaryDirectory() as d,m.archive(Path(d)) as db:
+            for t in (NOW,NOW+120,NOW+240):
+                e.enrich_top(Path(d),db,fake,[(2,950)],m.cache_match_details,m.Quota,settings(),t)
+            assert fake.posts==[2]
+            assert db.execute('SELECT pause_seconds FROM enrichment WHERE id=2').fetchone()==(0,)
+
+    def test_missing_replay_backs_off_and_stops_at_three_attempts(self):
+        from unittest.mock import patch
+        with TemporaryDirectory() as d,m.archive(Path(d)) as db:
+            p=Path(d); executable=p/'extractor';executable.touch(mode=0o700)
+            m.cache_match_details(db,2,950,details(2,True,[]),NOW)
+            args=settings(details=0,parse_requests=0,replays=1,extractor=executable)
+            with patch.object(e,'download',side_effect=FileNotFoundError) as download:
+                for t,count in [(0,1),(60,1),(120,2),(600,2),(720,3),(86401,3)]:
+                    e.enrich_top(p,db,Fake(),[(2,950)],m.cache_match_details,m.Quota,args,NOW+t)
+                    assert download.call_count==count
+            with patch.object(e,'download',side_effect=FileNotFoundError) as download:
+                m.cache_match_details(db,2,950,details(2,True,[])|{'replay_url':'http://replay123.valve.net/570/2_1618.dem.bz2'},NOW+86401)
+                e.enrich_top(p,db,Fake(),[(2,950)],m.cache_match_details,m.Quota,args,NOW+86401)
+                download.assert_called_once()
+                assert db.execute('SELECT attempts FROM replay_retry').fetchone()==(1,)
 
     def test_detail_backoff_applies_to_the_whole_queue(self):
         class Limited(Fake):

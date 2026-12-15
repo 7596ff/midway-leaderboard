@@ -24,8 +24,29 @@ CREATE TABLE IF NOT EXISTS enrichment (
 CREATE TABLE IF NOT EXISTS replay_pause (
  id INTEGER PRIMARY KEY, seconds INTEGER, extract_key TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS parse_retry (
+ id INTEGER PRIMARY KEY, attempts INTEGER NOT NULL, next_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS replay_retry (
+ id INTEGER PRIMARY KEY, source TEXT NOT NULL, attempts INTEGER NOT NULL, next_at INTEGER NOT NULL
+);
 """
 DAY = 86400
+MAX_ATTEMPTS = 3
+RETRY_DELAYS = (120, 600)
+QUEUE_POLL = 120
+
+
+def next_attempt(now, attempts):
+    return now+RETRY_DELAYS[attempts-1] if attempts<MAX_ATTEMPTS else now
+
+
+def record_replay_failure(db, mid, source, attempts, now):
+    attempts+=1
+    with db:
+        db.execute('INSERT OR REPLACE INTO replay_retry VALUES(?,?,?,?)',
+                   (mid,source,attempts,next_attempt(now,attempts)))
+    return attempts
 MIB = 1024 * 1024
 REPLAY_URL = re.compile(r'https?://replay[0-9]{1,5}\.valve\.net/570/([1-9][0-9]{0,18})_([0-9]{1,12})\.dem\.bz2')
 
@@ -71,7 +92,7 @@ def pause_seconds(doc):
 def remember(db, mid, doc, now):
     parsed = (doc.get('od_data') or {}).get('has_parsed') is True
     queue = db.execute('SELECT parse_state,request_after FROM enrichment WHERE id=?',(mid,)).fetchone()
-    delay = DAY if parsed else 180 if queue and queue[0] in ('attempted','submitted') and now-queue[1]<900 else 3600
+    delay = DAY if parsed else QUEUE_POLL if queue and queue[0] in ('attempted','submitted') and now-queue[1]<1800 else 1800
     with db:
         db.execute("""INSERT INTO enrichment(id,od_parsed,pause_seconds,replay_url,lookup_after)
             VALUES(?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET
@@ -190,11 +211,25 @@ def enrich_top(state, db, api, top, remember_match, quota, args, now):
     def candidate_rows():
         # Exactly one bounded lookup per leaderboard candidate; no scans of the archive.
         return [(mid,duration,*db.execute("""SELECT od_parsed,pause_seconds,replay_url,lookup_after,
-                  parse_state,request_after,enrichment.extract_key,extract_after,difficulty,
+                  parse_state,request_after,enrichment.extract_key,difficulty,
                   replay_pause.extract_key,replay_pause.seconds FROM enrichment LEFT JOIN replay_pause USING(id) WHERE id=?""",(mid,)).fetchone())
                 for mid,duration in top]
 
+    # Migrate legacy job receipts without issuing another POST. Older workers
+    # sometimes stored no submission timestamp and waited an hour to read back.
+    with db:
+        for mid,_,_,_,_,_,status,submitted_at,*_ in candidate_rows():
+            if status not in ('attempted','submitted','rejected'):
+                continue
+            recorded_at=submitted_at or now
+            inserted=db.execute('INSERT OR IGNORE INTO parse_retry VALUES(?,?,?)',
+                                (mid,1,next_attempt(recorded_at,1))).rowcount
+            if inserted and status=='submitted':
+                db.execute('UPDATE enrichment SET request_after=?,lookup_after=MIN(lookup_after,?) WHERE id=?',
+                           (recorded_at,now,mid))
+
     # Check never-visited/oldest-due candidates first so one unreadable row cannot starve new ones.
+    checked = set()
     eligible = sorted(candidate_rows(),key=lambda r:r[5])
     rate_limited = blocked_until(db,'enrich_opendota_after')>now
     for mid,duration,parsed,pause,url,due,*_ in eligible:
@@ -205,36 +240,72 @@ def enrich_top(state, db, api, top, remember_match, quota, args, now):
         counts['details'] += 1
         try:
             remember_match(db,mid,duration,api.get(f'matches/{mid}'),now)
+            checked.add(mid)
         except quota as e:
             defer_until(db,'enrich_opendota_after',now+e.retry_in)
             rate_limited = True
             break
         except (OSError, ValueError):
             with db:
-                db.execute('UPDATE enrichment SET lookup_after=? WHERE id=?',(now+3600,mid))
+                db.execute('UPDATE enrichment SET lookup_after=? WHERE id=?',(now+1800,mid))
 
     if not rate_limited and blocked_until(db,'enrich_submit_after')<=now:
-        for mid,_,parsed,_,_,_,status,request_after,*_ in candidate_rows():
+        for mid,duration,parsed,_,url,_,status,requested_at,*_ in candidate_rows():
             if counts['parse_requests']>=args.parse_requests or time.monotonic()>=deadline:
                 break
-            if parsed != 0 or status is not None or request_after>now:
+            if parsed!=0 or status not in (None,'submitted'):
                 continue
-            # Reserve before POST. After an ambiguous failure poll details, never blindly repeat a write.
+            attempts,due=db.execute('SELECT attempts,next_at FROM parse_retry WHERE id=?',(mid,)).fetchone() or (0,0)
+            if attempts>=MAX_ATTEMPTS or due>now or requested_at>now:
+                continue
+            job,=db.execute('SELECT parse_job FROM enrichment WHERE id=?',(mid,)).fetchone()
+            if status=='submitted':
+                if url or not job or counts['details']>=args.details:
+                    continue
+                try:
+                    if mid not in checked:
+                        counts['details']+=1
+                        doc=api.get(f'matches/{mid}')
+                        remember_match(db,mid,duration,doc,now)
+                        if (doc.get('od_data') or {}).get('has_parsed') is True or valve_url(doc.get('replay_url'),mid):
+                            continue
+                    # A missing queue receipt alone does not establish a failure;
+                    # only resubmit if fresh match details also lack a usable result.
+                    if counts['details']>=args.details or time.monotonic()>=deadline:
+                        continue
+                    counts['details']+=1
+                    if api.parse_job_pending(job):
+                        with db: db.execute('UPDATE parse_retry SET next_at=? WHERE id=?',(now+QUEUE_POLL,mid))
+                        continue
+                except quota as e:
+                    defer_until(db,'enrich_opendota_after',now+e.retry_in)
+                    break
+                except (OSError,ValueError):
+                    with db: db.execute('UPDATE parse_retry SET next_at=? WHERE id=?',(now+QUEUE_POLL,mid))
+                    continue
+            if time.monotonic()>=deadline:
+                break
+            # Reserve before POST. A timed-out or otherwise ambiguous submission
+            # has no trusted job ID, so poll the match but never blindly repeat it.
             with db:
-                db.execute("UPDATE enrichment SET parse_state='attempted',request_after=?,lookup_after=MIN(lookup_after,?) WHERE id=?",(now,now+90,mid))
+                db.execute('INSERT OR REPLACE INTO parse_retry VALUES(?,?,?)',
+                           (mid,attempts+1,next_attempt(now,attempts+1)))
+                db.execute("UPDATE enrichment SET parse_state='attempted',parse_job=NULL,request_after=?,lookup_after=MIN(lookup_after,?) WHERE id=?",(now,now+90,mid))
             counts['parse_requests'] += 1
             try:
-                job = api.request_parse(mid)
+                new_job=api.request_parse(mid)
             except quota as e:
                 with db:
-                    db.execute('UPDATE enrichment SET parse_state=NULL,request_after=? WHERE id=?',(now+e.retry_in,mid))
+                    db.execute('UPDATE enrichment SET parse_state=?,parse_job=?,request_after=? WHERE id=?',(status,job,requested_at,mid))
+                    db.execute('INSERT OR REPLACE INTO parse_retry VALUES(?,?,?)',(mid,attempts,now+e.retry_in))
                 defer_until(db,'enrich_opendota_after',now+e.retry_in)
                 break
             except HTTPError as e:
+                code=e.code
                 e.close()
-                with db:
-                    db.execute("UPDATE enrichment SET parse_state='rejected' WHERE id=?",(mid,))
-                if e.code in (401,403):
+                if 400<=code<500 and code!=408:
+                    with db: db.execute("UPDATE enrichment SET parse_state='rejected' WHERE id=?",(mid,))
+                if code in (401,403):
                     defer_until(db,'enrich_submit_after',now+DAY)
                     print('OpenDota parse queue requires permission; stopping submissions for this pass',flush=True)
                     break
@@ -242,7 +313,7 @@ def enrich_top(state, db, api, top, remember_match, quota, args, now):
             except (OSError,ValueError):
                 continue
             with db:
-                db.execute("UPDATE enrichment SET parse_state='submitted',parse_job=? WHERE id=?",(job,mid))
+                db.execute("UPDATE enrichment SET parse_state='submitted',parse_job=? WHERE id=?",(new_job,mid))
 
     if args.replays and args.extractor and args.extractor.is_file() and os.access(args.extractor,os.X_OK):
         extractor = args.extractor.resolve()
@@ -253,17 +324,23 @@ def enrich_top(state, db, api, top, remember_match, quota, args, now):
             return candidate if candidate is not None and candidate.is_file() else None
 
         available = [(row,local_demo(row[0])) for row in candidate_rows()]
-        for (mid,_,_,api_pause,url,_,_,_,old_key,due,old_difficulty,pause_key,local_pause), local in sorted(available,key=lambda item:item[1] is None):
+        for (mid,_,_,api_pause,url,_,_,_,old_key,old_difficulty,pause_key,local_pause), local in sorted(available,key=lambda item:item[1] is None):
             if counts['replays']>=args.replays or time.monotonic()>=deadline:
                 break
             needs_difficulty = old_difficulty is None and old_key!=key
             needs_pause = (getattr(args,'replay_pauses',False) and api_pause is None
                            and local_pause is None and pause_key!=key)
-            if not (needs_difficulty or needs_pause) or due>now:
+            if not (needs_difficulty or needs_pause):
                 continue
             if local is None and (not url or blocked_until(db,'enrich_valve_after')>now):
                 continue
+            source=f'{key}:{"local" if local is not None else url}'
+            prior=db.execute('SELECT attempts,next_at FROM replay_retry WHERE id=? AND source=?',(mid,source)).fetchone()
+            attempts,next_at=prior or (0,0)
+            if attempts>=MAX_ATTEMPTS or next_at>now:
+                continue
             counts['replays'] += 1
+            pause_failed=False
             try:
                 with TemporaryDirectory(dir=args.scratch or state,prefix='replay-') as tmp:
                     scratch = Path(tmp)
@@ -278,7 +355,8 @@ def enrich_top(state, db, api, top, remember_match, quota, args, now):
                         try:
                             difficulty,level,seconds = run_extractor(extractor,mid,replay,scratch,pauses=True)
                         except (ValueError,subprocess.CalledProcessError):
-                            # Some demos can verify the opening difficulty but not the full pause stream.
+                            # Keep verified opening difficulty even if the full pause scan needs another attempt.
+                            pause_failed=True
                             seconds = None
                             difficulty,level = run_extractor(extractor,mid,replay,scratch) if needs_difficulty else (None,None)
                     else:
@@ -288,24 +366,28 @@ def enrich_top(state, db, api, top, remember_match, quota, args, now):
                 e.close()
                 if status in (429,503):
                     defer_until(db,'enrich_valve_after',now+delay)
+                    print(f'Replay {mid}: Valve HTTP {status}; honoring provider backoff',flush=True)
                 else:
-                    with db:
-                        db.execute('UPDATE enrichment SET extract_after=? WHERE id=?',(now+DAY,mid))
-                print(f'Replay {mid}: Valve HTTP {status}',flush=True)
+                    attempt=record_replay_failure(db,mid,source,attempts,now)
+                    print(f'Replay {mid}: Valve HTTP {status} (attempt {attempt}/{MAX_ATTEMPTS})',flush=True)
                 continue
             except (OSError,ValueError,EOFError,subprocess.SubprocessError):
-                with db:
-                    db.execute('UPDATE enrichment SET extract_after=? WHERE id=?',(now+DAY,mid))
-                print(f'Replay {mid}: not available or not yet decoded',flush=True)
+                attempt=record_replay_failure(db,mid,source,attempts,now)
+                print(f'Replay {mid}: unavailable or failed to decode (attempt {attempt}/{MAX_ATTEMPTS})',flush=True)
                 continue
             with db:
-                if needs_pause:
+                if not pause_failed:
+                    db.execute('DELETE FROM replay_retry WHERE id=?',(mid,))
+                if needs_pause and not pause_failed:
                     db.execute('INSERT OR REPLACE INTO replay_pause VALUES(?,?,?)',(mid,seconds,key))
                 if needs_difficulty:
                     db.execute('UPDATE enrichment SET extract_key=?,difficulty=?,insanity_level=?,extract_after=0 WHERE id=?',
                                (key,difficulty,level,mid))
                 else:
                     db.execute('UPDATE enrichment SET extract_after=0 WHERE id=?',(mid,))
+            if pause_failed:
+                attempt=record_replay_failure(db,mid,source,attempts,now)
+                print(f'Replay {mid}: full pause scan failed (attempt {attempt}/{MAX_ATTEMPTS})',flush=True)
             if needs_difficulty:
                 counts['difficulty_known'] += difficulty is not None
             if needs_pause:
