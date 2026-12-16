@@ -28,6 +28,8 @@ ARCHIVE_FILTER = 'won=1 AND duration>900'
 DIFFICULTIES = ('1','2','3','4','5','insanity')
 LEADERBOARD_SIZE = 100
 TIER_SCAN_LIMIT = 1000
+# One 10-unit Explorer request per hourly standings refresh.
+REFRESH_RESERVE = 24 * 10
 
 
 def iso(t):
@@ -47,9 +49,10 @@ def atomic(path, data):
 
 
 class Quota(Exception):
-    def __init__(self,message,retry_in=60):
+    def __init__(self,message,retry_in=60,*,daily=False):
         super().__init__(message)
         self.retry_in=retry_in
+        self.daily=daily
 
 
 class ArchiveBusy(Exception):
@@ -95,9 +98,14 @@ class OpenDota:
                 raw_delay = e.headers.get('Retry-After', '')
                 daily = limit_header(e.headers.get('X-Rate-Limit-Remaining-Day'))
                 e.close()
-                daily_exhausted = daily is not None and daily < cost
-                delay = enrich.retry_delay(raw_delay, 1800 if daily_exhausted else 65)
-                if attempt or not explorer or daily_exhausted or delay>120:
+                daily_exhausted = daily is not None and daily < 0
+                if daily_exhausted:
+                    # OpenDota expires its anonymous daily bucket at end of UTC day.
+                    reset=86400-int(time.time())%86400
+                    raise Quota('OpenDota daily quota exhausted; keeping last snapshot',
+                                max(reset,enrich.retry_delay(raw_delay,reset)),daily=True) from None
+                delay = enrich.retry_delay(raw_delay,65)
+                if attempt or not explorer or delay>120:
                     raise Quota('OpenDota quota exhausted; keeping last snapshot',delay) from None
                 time.sleep(max(1, delay))
                 self.minute = int(time.time()) // 60
@@ -283,6 +291,8 @@ def make_snapshot(state, db, api, detail_budget, *, published_at=None, scan_limi
     known = json.loads((state/'heroes.json').read_text())
     top = db.execute(f'SELECT id,start,duration,heroes FROM matches WHERE {ARCHIVE_FILTER} ORDER BY duration,id LIMIT 100').fetchall()
     loaded=0
+    if enrich.blocked_until(db,'opendota_daily_after')>int(time.time()):
+        detail_budget=0
     cache={}
 
     def record(mid,start,duration,heroes,*,fetch=False):
@@ -325,8 +335,46 @@ def make_snapshot(state, db, api, detail_budget, *, published_at=None, scan_limi
     print(f'{len(records)} leaderboard rows; {loaded} match details attempted; archive from {payload["coverage_from"]}',flush=True)
 
 
+def collect_recent_then_backfill(db, api, pages, now):
+    # Delay archival long enough that most games starting in a window have finished.
+    through=now//HOUR*HOUR-HOUR
+    with db:
+        db.execute("INSERT OR IGNORE INTO settings VALUES('anchor',?)",(max(START,through-HOUR),))
+    anchor=db.execute("SELECT value FROM settings WHERE key='anchor'").fetchone()[0]
+    # Only standalone recent polling may spend the last daily quota units.
+    if enrich.blocked_until(db,'opendota_daily_after')>now:
+        return False
+    try:
+        rows=api.leaders(max(START,now-2*HOUR),now)
+    except Quota as e:
+        if not e.daily:
+            raise
+        enrich.defer_until(db,'opendota_daily_after',int(time.time())+e.retry_in)
+        print(f'{e}; waiting for the UTC reset',flush=True)
+        return False
+    with db:
+        save_rows(db,([r[k] for k in COLUMNS.split(',')] for r in rows))
+    api.daily_reserve=REFRESH_RESERVE
+    for _ in range(pages):
+        window=choose_window(db,anchor,through)
+        if window is None:
+            break
+        try:
+            n,done=page_into_window(db,api,window)
+        except (Quota,OSError,ValueError) as e:
+            # Keep ingestion evidence for the new standings, not a stale build
+            # merely because the older archive could not advance this pass.
+            if isinstance(e,Quota) and e.daily:
+                enrich.defer_until(db,'opendota_daily_after',int(time.time())+e.retry_in)
+            detail=f'HTTP {e.code}' if isinstance(e,HTTPError) else type(e).__name__
+            print(f'Backfill deferred ({detail}); publishing fresh standings',flush=True)
+            break
+        print('Archived page:',iso(window),n,'complete' if done else 'more',flush=True)
+    return True
+
+
 def sync(state, args):
-    api=OpenDota(daily_reserve=240 if args.action=='enrich' else 0)
+    api=OpenDota(daily_reserve=REFRESH_RESERVE if args.action=='enrich' else 0)
     with archive(state) as db:
         if not (state/'heroes.json').exists():
             atomic(state/'heroes.json',api.get('constants/heroes'))
@@ -345,21 +393,8 @@ def sync(state, args):
                         save_rows(db,([r[k] for k in COLUMNS.split(',')] for r in rows))
                     print('Seed leaderboard:',iso(begin),len(rows),flush=True)
         elif args.action=='collect':
-            now=int(time.time())
-            # Delay archival long enough that most games starting in a window have finished.
-            through=now//HOUR*HOUR-HOUR
-            with db:
-                db.execute("INSERT OR IGNORE INTO settings VALUES('anchor',?)",(max(START,through-HOUR),))
-            anchor=db.execute("SELECT value FROM settings WHERE key='anchor'").fetchone()[0]
-            # Recent winners reach the board before their hour is ready to be archived.
-            rows=api.leaders(max(START,now-2*HOUR),now)
-            with db:
-                save_rows(db,([r[k] for k in COLUMNS.split(',')] for r in rows))
-            for _ in range(args.pages):
-                window=choose_window(db,anchor,through)
-                if window is None: break
-                n,done=page_into_window(db,api,window)
-                print('Archived page:',iso(window),n,'complete' if done else 'more',flush=True)
+            if not collect_recent_then_backfill(db,api,args.pages,int(time.time())):
+                return
         if args.action=='enrich':
             top=scan_candidates(db,tier_rows(db),args.scan_limit)
             if not enrich.enrich_top(state,db,api,top,cache_match_details,Quota,args,int(time.time())):

@@ -51,6 +51,45 @@ class MidwayTest(unittest.TestCase):
             buckets['insanity'].pop()
             assert [mid for mid,_ in m.scan_candidates(db,buckets,8)]==list(range(1,9))
 
+    def test_backfill_quota_never_discards_recent_wins(self):
+        from unittest.mock import patch
+        now=m.START+4*m.HOUR
+        with TemporaryDirectory() as d,m.archive(Path(d)) as db:
+            p=Path(d); m.atomic(p/'heroes.json',{})
+            class QuotaBackfill:
+                daily_reserve=0
+                def leaders(self,*_):
+                    self.assert_budget()
+                    return [dict(zip(m.COLUMNS.split(','),[11,now-600,960,True,[35,36,37,38]]))]
+                def assert_budget(self): assert self.daily_reserve==0
+                def page(self,*_):
+                    assert self.daily_reserve==m.REFRESH_RESERVE
+                    raise m.Quota('Backfill reserve')
+            api=QuotaBackfill()
+            with patch.object(m.time,'time',return_value=now):
+                assert m.collect_recent_then_backfill(db,api,8,now)
+                m.make_snapshot(p,db,api,0)
+            data=json.loads((p/'matches.json').read_text())
+            assert data['matches'][0]['match_id']==11 and data['updated_at']==m.iso(now)
+            assert db.execute('SELECT count(*) FROM windows').fetchone()==(0,)
+
+    def test_daily_quota_waits_for_utc_reset_without_replacing_snapshot(self):
+        from email.message import Message
+        from types import SimpleNamespace
+        from unittest.mock import Mock,patch
+        now=m.START+21*m.HOUR
+        headers=Message();headers['X-Rate-Limit-Remaining-Day']='-10'
+        api=m.OpenDota();api.opener=Mock()
+        api.opener.open.side_effect=HTTPError('https://api.opendota.com/api/explorer',429,'limited',headers,None)
+        with TemporaryDirectory() as d,patch.object(m.time,'time',return_value=now),patch.object(m,'OpenDota',return_value=api):
+            p=Path(d);m.atomic(p/'heroes.json',{});m.atomic(p/'matches.json',{'updated_at':'existing'})
+            args=SimpleNamespace(action='collect',pages=8,details=0,scan_limit=1000)
+            m.sync(p,args);m.sync(p,args)
+            api.opener.open.assert_called_once()
+            assert json.loads((p/'matches.json').read_text())=={'updated_at':'existing'}
+            with m.archive(p) as db:
+                assert m.enrich.blocked_until(db,'opendota_daily_after')==m.START+86400
+
     def test_snapshot_fallback_and_single_endpoint(self):
         with TemporaryDirectory() as d, m.archive(Path(d)) as db:
             p=Path(d); m.atomic(p/'heroes.json',{'35':{'localized_name':'Sniper'}})

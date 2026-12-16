@@ -70,6 +70,11 @@ def defer_until(db,key,when):
         db.execute('INSERT OR REPLACE INTO settings VALUES(?,?)',(key,when))
 
 
+def record_opendota_limit(db, error, now):
+    key='opendota_daily_after' if error.daily else 'enrich_opendota_after'
+    defer_until(db,key,now+error.retry_in)
+
+
 def valve_url(url, mid):
     # This comes from OpenDota over TLS, not from the public API or a browser.
     # Valve advertises HTTP replay URLs; those hosts do not all provide HTTPS.
@@ -231,7 +236,7 @@ def enrich_top(state, db, api, top, remember_match, quota, args, now):
     # Check never-visited/oldest-due candidates first so one unreadable row cannot starve new ones.
     checked = set()
     eligible = sorted(candidate_rows(),key=lambda r:r[5])
-    rate_limited = blocked_until(db,'enrich_opendota_after')>now
+    rate_limited = max(blocked_until(db,'enrich_opendota_after'),blocked_until(db,'opendota_daily_after'))>now
     for mid,duration,parsed,pause,url,due,*_ in eligible:
         if rate_limited or counts['details']>=args.details or time.monotonic()>=deadline:
             break
@@ -242,7 +247,7 @@ def enrich_top(state, db, api, top, remember_match, quota, args, now):
             remember_match(db,mid,duration,api.get(f'matches/{mid}'),now)
             checked.add(mid)
         except quota as e:
-            defer_until(db,'enrich_opendota_after',now+e.retry_in)
+            record_opendota_limit(db,e,int(time.time()) if e.daily else now)
             rate_limited = True
             break
         except (OSError, ValueError):
@@ -278,7 +283,7 @@ def enrich_top(state, db, api, top, remember_match, quota, args, now):
                         with db: db.execute('UPDATE parse_retry SET next_at=? WHERE id=?',(now+QUEUE_POLL,mid))
                         continue
                 except quota as e:
-                    defer_until(db,'enrich_opendota_after',now+e.retry_in)
+                    record_opendota_limit(db,e,int(time.time()) if e.daily else now)
                     break
                 except (OSError,ValueError):
                     with db: db.execute('UPDATE parse_retry SET next_at=? WHERE id=?',(now+QUEUE_POLL,mid))
@@ -298,7 +303,7 @@ def enrich_top(state, db, api, top, remember_match, quota, args, now):
                 with db:
                     db.execute('UPDATE enrichment SET parse_state=?,parse_job=?,request_after=? WHERE id=?',(status,job,requested_at,mid))
                     db.execute('INSERT OR REPLACE INTO parse_retry VALUES(?,?,?)',(mid,attempts,now+e.retry_in))
-                defer_until(db,'enrich_opendota_after',now+e.retry_in)
+                record_opendota_limit(db,e,int(time.time()) if e.daily else now)
                 break
             except HTTPError as e:
                 code=e.code

@@ -9,8 +9,12 @@ The static page under `docs/` reads `matches.json`. The private Python service
 stores match IDs, start times, duration, outcome, and hero IDs in SQLite. Only
 leaderboard candidates need individual match requests for public player names.
 It archives wins, losses, and short matches in resumable UTC-hour windows.
-Each run is bounded and works through older windows after current ones. Very late
-or missing OpenDota records are not guaranteed. A partial archive is marked as such.
+Each run is bounded and works through older windows after current ones. Only
+the hourly recent-winner query can spend the last 240 daily quota units. If
+backfill is throttled after that query succeeds, the public snapshot still
+refreshes. Confirmed daily exhaustion pauses OpenDota work until the UTC reset
+without replacing the last snapshot. Very late or missing OpenDota records
+are not guaranteed; a partial archive is marked as such.
 
 ## Run a private test
 
