@@ -25,6 +25,9 @@ API = 'https://api.opendota.com/api/'
 EVENT = 'game_mode=19 AND lobby_type=12'
 COLUMNS = 'match_id,start_time,duration,radiant_win,radiant_team'
 ARCHIVE_FILTER = 'won=1 AND duration>900'
+DIFFICULTIES = ('1','2','3','4','5','insanity')
+LEADERBOARD_SIZE = 100
+TIER_SCAN_LIMIT = 1000
 
 
 def iso(t):
@@ -238,14 +241,57 @@ def cache_match_details(db, mid, duration, doc, now):
     return pairs
 
 
-def make_snapshot(state, db, api, detail_budget, *, published_at=None):
+def tier_rows(db):
+    # Start with the much smaller enriched table: do not scan the raw archive
+    # to discover difficulty, because only the replay supplies that field.
+    buckets={tier:[] for tier in DIFFICULTIES}
+    for tier, mid, start, duration, heroes in db.execute("""SELECT e.difficulty,m.id,m.start,m.duration,m.heroes
+           FROM enrichment e CROSS JOIN matches m ON m.id=e.id
+           WHERE e.difficulty IN ('1','2','3','4','5','insanity') AND m.won=1 AND m.duration>900
+           ORDER BY m.duration,m.id"""):
+        if len(buckets[tier])<LEADERBOARD_SIZE:
+            buckets[tier].append((mid,start,duration,heroes))
+    return buckets
+
+
+def scan_candidates(db, buckets, limit):
+    # The existing partial index walks the speed ranking, even if the raw
+    # archive contains millions of games. Keep a hard cap on the first pass.
+    cutoff = None
+    if all(len(rows)==LEADERBOARD_SIZE for rows in buckets.values()):
+        cutoff=max((rows[-1][2],rows[-1][0]) for rows in buckets.values())
+    if cutoff is None:
+        return db.execute(f"""SELECT id,duration FROM matches WHERE {ARCHIVE_FILTER}
+                            ORDER BY duration,id LIMIT ?""",(limit,)).fetchall()
+    return db.execute(f"""SELECT id,duration FROM matches WHERE {ARCHIVE_FILTER} AND (duration,id)<= (?,?)
+                         ORDER BY duration,id LIMIT ?""",(*cutoff,limit)).fetchall()
+
+
+def scan_summary(db, candidates, limit):
+    ids=[mid for mid,_ in candidates]
+    classified=0
+    # Stay below even legacy SQLite parameter limits.
+    for off in range(0,len(ids),400):
+        batch=ids[off:off+400]
+        placeholders=','.join('?' for _ in batch)
+        classified+=db.execute(f"""SELECT COUNT(*) FROM enrichment WHERE id IN ({placeholders})
+            AND difficulty IN ('1','2','3','4','5','insanity')""",batch).fetchone()[0]
+    return {'candidates':len(ids),'classified':classified,'limit':limit}
+
+
+def make_snapshot(state, db, api, detail_budget, *, published_at=None, scan_limit=TIER_SCAN_LIMIT):
     known = json.loads((state/'heroes.json').read_text())
     top = db.execute(f'SELECT id,start,duration,heroes FROM matches WHERE {ARCHIVE_FILTER} ORDER BY duration,id LIMIT 100').fetchall()
-    records=[]; loaded=0
-    for mid,start,duration,heroes in top:
+    loaded=0
+    cache={}
+
+    def record(mid,start,duration,heroes,*,fetch=False):
+        nonlocal loaded,detail_budget
+        if mid in cache:
+            return cache[mid]
         row=db.execute('SELECT players FROM roster WHERE id=?',(mid,)).fetchone()
         pairs=json.loads(row[0]) if row else None
-        if pairs is None and loaded<detail_budget:
+        if fetch and pairs is None and loaded<detail_budget:
             loaded+=1
             try:
                 pairs=cache_match_details(db,mid,duration,api.get(f'matches/{mid}'),int(time.time()))
@@ -256,9 +302,15 @@ def make_snapshot(state, db, api, detail_budget, *, published_at=None):
         pairs = pairs if pairs is not None else [(i,None) for i in json.loads(heroes)]
         details=db.execute("""SELECT COALESCE(enrichment.pause_seconds,replay_pause.seconds),difficulty,insanity_level
             FROM enrichment LEFT JOIN replay_pause USING(id) WHERE id=?""",(mid,)).fetchone()
-        records.append({'match_id':mid,'duration':duration,'start_time':start,**enrich.snapshot_fields(details),'players':[
+        cache[mid]={'match_id':mid,'duration':duration,'start_time':start,**enrich.snapshot_fields(details),'players':[
             {'hero_id':hid,'hero':known.get(str(hid),{}).get('localized_name') or f'Hero {hid}', 'player':player}
-            for hid,player in pairs]})
+            for hid,player in pairs]}
+        return cache[mid]
+
+    records=[record(*row,fetch=True) for row in top]
+    buckets=tier_rows(db)
+    difficulties={tier:[record(*row) for row in rows] for tier,rows in buckets.items()}
+    candidates=scan_candidates(db,buckets,scan_limit)
     windows=[r[0] for r in db.execute('SELECT start FROM windows WHERE done=1 ORDER BY start')]
     through=(windows[-1]+HOUR) if windows else None
     # Only report a continuous range, even if an operator made a separate historical probe.
@@ -268,7 +320,7 @@ def make_snapshot(state, db, api, detail_budget, *, published_at=None):
         first=prev
     payload={'updated_at':published_at or iso(int(time.time())),'coverage_from':iso(first),'coverage_through':iso(through),
              'partial':first!=START or through is None or through < int(time.time())//HOUR*HOUR-HOUR,
-             'matches':records}
+             'matches':records,'difficulties':difficulties,'difficulty_scan':scan_summary(db,candidates,scan_limit)}
     atomic(state/'matches.json',payload)
     print(f'{len(records)} leaderboard rows; {loaded} match details attempted; archive from {payload["coverage_from"]}',flush=True)
 
@@ -309,7 +361,7 @@ def sync(state, args):
                 n,done=page_into_window(db,api,window)
                 print('Archived page:',iso(window),n,'complete' if done else 'more',flush=True)
         if args.action=='enrich':
-            top=db.execute(f'SELECT id,duration FROM matches WHERE {ARCHIVE_FILTER} ORDER BY duration,id LIMIT 100').fetchall()
+            top=scan_candidates(db,tier_rows(db),args.scan_limit)
             if not enrich.enrich_top(state,db,api,top,cache_match_details,Quota,args,int(time.time())):
                 return
             # Metadata refresh must not make stale match ingestion look fresh.
@@ -317,9 +369,9 @@ def sync(state, args):
                 published_at=json.loads((state/'matches.json').read_text())['updated_at']
             except FileNotFoundError:
                 published_at=None
-            make_snapshot(state,db,api,0,published_at=published_at)
+            make_snapshot(state,db,api,0,published_at=published_at,scan_limit=args.scan_limit)
         else:
-            make_snapshot(state,db,api,args.details)
+            make_snapshot(state,db,api,args.details,scan_limit=args.scan_limit)
 
 
 def handler(state, preview_site=None):
@@ -373,6 +425,7 @@ def main():
     cli.add_argument('--replay-pauses',action='store_true')
     cli.add_argument('--local-replays',type=Path)
     cli.add_argument('--scratch',type=Path)
+    cli.add_argument('--scan-limit',type=int,choices=range(100,TIER_SCAN_LIMIT+1),default=TIER_SCAN_LIMIT,metavar=f'100..{TIER_SCAN_LIMIT}')
     cli.add_argument('--pass-seconds',type=int,choices=range(1,121),default=45,metavar='1..120')
     args=cli.parse_args()
     if args.seed_from is not None and not START<=args.seed_from<=int(time.time()): cli.error('seed date is outside the event')

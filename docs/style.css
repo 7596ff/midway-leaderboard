@@ -54,6 +54,7 @@ header p, footer { color: var(--muted); font-size: 12px; }
 .pause { gap: 6px; min-height: 26px; }
 .pause input { margin: 0; accent-color: var(--accent); }
 .legend { color: var(--muted); }
+#scope:not(:empty) { margin-bottom: 8px; color: var(--muted); font-size: 12px; }
 #notice {
   margin: 0 0 8px;
   padding: 5px 8px;

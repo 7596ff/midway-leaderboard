@@ -26,6 +26,31 @@ class MidwayTest(unittest.TestCase):
             assert db.execute(f'SELECT id FROM matches WHERE {m.ARCHIVE_FILTER}').fetchall()==[(12,)]
             assert m.page_into_window(db,Fake([]),lo)==(0,True)
 
+    def test_tier_rankings_extend_beyond_overall_and_do_not_publish_unknowns(self):
+        with TemporaryDirectory() as d,m.archive(Path(d)) as db:
+            p=Path(d);m.atomic(p/'heroes.json',{})
+            with db:
+                m.save_rows(db,[[mid,m.START,1000+(mid//2),True,[35,36,37,38]] for mid in range(1,205)]
+                            +[[205,m.START,920,False,[35,36,37,38]], [206,m.START,901,True,[35,36,37,38]]])
+                db.executemany('INSERT INTO enrichment(id,difficulty,pause_seconds) VALUES(?,?,?)',
+                    [(mid,'1' if mid<=100 else '4',0) for mid in range(1,204)] + [(205,'4',0),(206,None,None)])
+            m.make_snapshot(p,db,Fake([]),0,scan_limit=200)
+            payload=json.loads((p/'matches.json').read_text())
+            assert len(payload['matches'])==100 and payload['matches'][0]['match_id']==206
+            assert [r['match_id'] for r in payload['difficulties']['4']]==list(range(101,201))
+            assert len(payload['difficulties']['1'])==100 and payload['difficulties']['insanity']==[]
+            assert payload['difficulty_scan']=={'candidates':200,'classified':199,'limit':200}
+            assert all(set(r)=={'match_id','duration','start_time','players','pause_seconds','difficulty','insanity_level'}
+                       for rows in payload['difficulties'].values() for r in rows)
+
+    def test_scan_stops_at_the_slowest_filled_tier_without_skipping_faster_unknowns(self):
+        with TemporaryDirectory() as d,m.archive(Path(d)) as db:
+            with db:m.save_rows(db,[[mid,m.START,1000+mid,True,[]] for mid in range(1,20)])
+            buckets={tier:[(13,m.START,1013,'[]')]*100 for tier in m.DIFFICULTIES}
+            assert [mid for mid,_ in m.scan_candidates(db,buckets,100)]==list(range(1,14))
+            buckets['insanity'].pop()
+            assert [mid for mid,_ in m.scan_candidates(db,buckets,8)]==list(range(1,9))
+
     def test_snapshot_fallback_and_single_endpoint(self):
         with TemporaryDirectory() as d, m.archive(Path(d)) as db:
             p=Path(d); m.atomic(p/'heroes.json',{'35':{'localized_name':'Sniper'}})

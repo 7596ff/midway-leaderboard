@@ -6,8 +6,8 @@
   <meta name="theme-color" content="#17202a">
   <meta name="referrer" content="no-referrer">
   <title>Midway of Madness · Top 100</title>
-  <link rel="stylesheet" href="./style.css?v=3">
-  <script type="module" src="./board.js?v=3"></script>
+  <link rel="stylesheet" href="./style.css?v=4">
+  <script type="module" src="./board.js?v=4"></script>
 </head>
 <body>
   <main>
@@ -39,7 +39,8 @@
       <span class="legend">∞ Insanity · ? Difficulty unknown · — Pauses unknown</span>
     </div>
     <p id="notice" role="status" hidden></p>
-    <table aria-label="Top 100 Midway of Madness wins, fastest first">
+    <div id="scope" role="status"></div>
+    <table aria-label="Top 100 Midway of Madness wins, fastest first" aria-describedby="scope">
       <thead>
         <tr>
           <th scope="col" aria-sort="ascending">Match time</th>
@@ -55,7 +56,7 @@
     </div>
     <footer>
       <p id="coverage"></p>
-      <p id="pause-help">Uncheck “Include paused runs” to see only confirmed pause-free wins within the overall top 100.</p>
+      <p id="pause-help">Uncheck “Include paused runs” to see only confirmed pause-free wins within the selected top 100.</p>
       <p>Times link to <a href="https://www.opendota.com/explorer">OpenDota</a>. Match starts use Eastern time.</p>
       <p>Hero icons by Valve · <a href="https://github.com/odota/dotaconstants">OpenDota dotaconstants</a></p>
     </footer>

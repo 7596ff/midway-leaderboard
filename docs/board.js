@@ -104,20 +104,41 @@ function matchRow(match) {
   return row;
 }
 
-function render(matches) {
+function render({ matches, difficulties }) {
   const filters = document.querySelector("#filters");
   const includePauses = document.querySelector("#include-pauses");
-  const rows = matches.map(match => ({ match, row: matchRow(match) }));
+  const scope = document.querySelector("#scope");
+  const overall = matches.slice(0, 100).filter(usable);
+
+  function ranking(difficulty) {
+    if (difficulty === "all") {
+      scope.textContent = "";
+      return overall;
+    }
+    const inTier = match => String(difficultyOf(match)) === difficulty;
+    const tier = difficulties?.[difficulty];
+    if (!Array.isArray(tier)) {
+      scope.textContent = "Difficulty rankings unavailable. Showing only wins from the overall top 100.";
+      return overall.filter(inTier);
+    }
+    const wins = tier.slice(0, 100).filter(usable).filter(inTier);
+    const count = wins.length < 100 ? ` · ${wins.length} ranked` : "";
+    scope.textContent = wins.length ? `Fastest verified so far${count}` : "";
+    return wins;
+  }
+
+  let selected, rows;
   function applyFilters() {
     const difficulty = filters.querySelector("input[name=difficulty]:checked").value;
-    const visible = rows.filter(({ match }) =>
-      (difficulty === "all" || String(difficultyOf(match)) === difficulty)
-      && (includePauses.checked || match.pause_seconds === 0)
-    );
+    if (difficulty !== selected) {
+      selected = difficulty;
+      rows = ranking(difficulty).map(match => ({ match, row: matchRow(match) }));
+    }
+    const visible = includePauses.checked ? rows : rows.filter(({ match }) => match.pause_seconds === 0);
     body.replaceChildren(...visible.map(({ row }) => row));
     status.hidden = visible.length > 0;
-    status.textContent = visible.length ? "" : matches.length
-      ? "No wins match these filters in the top 100." : "No qualifying wins yet.";
+    status.textContent = visible.length ? "" : rows.length
+      ? "No confirmed pause-free wins in this ranking." : "No qualifying wins in this ranking yet.";
   }
   filters.addEventListener("change", applyFilters);
   applyFilters();
@@ -184,7 +205,7 @@ async function load() {
       data = await readSnapshot("./matches.json", 4500);
     }
     showCoverage(data, fallback);
-    render(data.matches.slice(0, 100).filter(usable));
+    render(data);
   } catch {
     status.textContent = "Could not load the leaderboard. Reload to try again.";
   }

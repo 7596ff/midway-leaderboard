@@ -1,7 +1,9 @@
 # Midway of Madness leaderboard
 
 The top 100 OpenDota-indexed wins in Dota 2’s Midway of Madness event, strictly
-longer than 15 minutes. These are raw recorded times, not replay-verified records.
+longer than 15 minutes, plus up to 100 fastest verified runs per difficulty 1–5
+and Insanity. Rankings use raw recorded times; a replay verifies difficulty,
+not whether a run meets a particular speedrunning ruleset.
 
 The static page under `docs/` reads `matches.json`. The private Python service
 stores match IDs, start times, duration, outcome, and hero IDs in SQLite. Only
@@ -28,7 +30,7 @@ files. Run the tests with `cd private && python3 -m unittest -v`.
 
 Do not publish the archive, credentials, or an unrestricted API. Pages publishes
 only the static frontend and a seed snapshot as fallback. The production page
-fetches the live top-100 JSON from `https://athena.tail8f8986.ts.net:10000/matches.json`.
+fetches the live rankings from `https://athena.tail8f8986.ts.net:10000/matches.json`.
 Athena's public HTTPS proxy forwards to the loopback API, which exposes only
 `GET /matches.json`. The SQLite archive and collector remain private. No GitHub
 token is needed for data updates. Visitors see an explicit fallback warning
@@ -36,9 +38,12 @@ if the live request fails; the fallback is not updated hourly.
 
 ## Leaderboard enrichment
 
-Run `private/midway.py enrich` separately from `collect` to enrich only the
-current overall top 100. The user timer runs once a minute except around the
-hourly archive handoff, and skips the pass if collection holds the writer lock.
+Run `private/midway.py enrich` separately from `collect`. The first pass
+examines up to 1,000 fastest indexed wins, with cached tier results retained if
+new matches push them outside that candidate range. If all six lists fill,
+work is limited to candidates at or ahead of the slowest 100th-place cutoff.
+The timer runs once a minute except around the hourly archive handoff, and
+skips the pass if collection holds the writer lock.
 It checks up to 30 details, submits up to 6 parse requests, and processes up to 8
 replays serially per pass. OpenDota's reported minute budget (10 units per parse
 request) controls throughput; enrichment reserves 240 units of daily headroom
@@ -48,8 +53,10 @@ snapshot. Pause time comes from parsed OpenDota data when available. If it is
 missing, `--replay-pauses` derives the same per-pause whole-second totals from a
 complete replay. Neither source is evidence of shopping. `null` is unknown,
 never zero. Unchecking **Include paused runs**
-keeps only known zero-pause matches. Difficulty filters apply within the same
-100 rows and use only a value verified from a replay.
+keeps only known zero-pause matches in the selected list. Each difficulty has
+its own ranking from verified replay metadata, not a filter on the overall 100.
+Missing replays and incomplete archive coverage can leave gaps even in a filled
+list. The feed includes counts for the candidate range, not a completeness claim.
 
 Existing OpenDota parse data is reused. Unavailable replays get at most three
 attempts, with waits of at least two and ten minutes. Before re-requesting an
