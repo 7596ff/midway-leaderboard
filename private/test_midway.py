@@ -105,6 +105,8 @@ class MidwayTest(unittest.TestCase):
             with m.archive(p) as db:
                 with db:db.executemany('INSERT INTO windows VALUES(?,?,0,1)',[(t,t),(t+2*m.HOUR,t+2*m.HOUR)])
                 assert m.archive_edge(db,t)==t+m.HOUR  # never skips the unfinished hour
+                assert m.choose_window(db,t,t+3*m.HOUR)==t+m.HOUR
+                assert m.choose_window(db,t+2*m.HOUR,t+3*m.HOUR) is None  # no backward scan
                 assert m.poll_standings(db,api,t,now)
                 assert m.enrich.blocked_until(db,'standings_through')==t+3*m.HOUR
             with m.archive(p) as db:

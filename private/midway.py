@@ -232,16 +232,10 @@ def page_into_window(db, api, lo):
 
 
 def choose_window(db, anchor, through):
-    # Prefer incoming hours, then move backward from the first completed hour.
-    for lo in range(anchor,through,HOUR):
-        record=db.execute('SELECT done FROM windows WHERE start=?',(lo,)).fetchone()
-        if not record or not record[0]:
-            return lo
-    for lo in range(anchor-HOUR,START-1,-HOUR):
-        record=db.execute('SELECT done FROM windows WHERE start=?',(lo,)).fetchone()
-        if not record or not record[0]:
-            return lo
-    return None
+    # Repair gaps and advance from the existing live ingestion anchor. Do not
+    # reopen the earlier seeded days just because forward collection is caught up.
+    cursor=archive_edge(db,anchor)
+    return cursor if cursor<through else None
 
 
 def clean_name(s):

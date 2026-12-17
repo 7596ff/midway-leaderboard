@@ -13,7 +13,7 @@ Standings polls store a UTC `standings_through` cursor with their rows. After
 quota or an outage the collector resumes from that cursor (or the contiguous
 raw archive edge), with a one-hour overlap, instead of jumping to now. The full
 archive has a separate `(start_time, match_id)` cursor advanced only with a
-committed page. Recent gaps take precedence over older backfill. Newly closed
+committed page. Recent gaps take precedence; scheduled collection no longer walks backward into seeded days. Newly closed
 hours get an extra hour of grace before being scanned. A bounded cursor
 prevents skipping time during an outage; OpenDota may still insert games late
 behind a completed scan or never index them.
