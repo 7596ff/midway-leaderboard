@@ -97,7 +97,7 @@ def pause_seconds(doc):
 def remember(db, mid, doc, now):
     parsed = (doc.get('od_data') or {}).get('has_parsed') is True
     queue = db.execute('SELECT parse_state,request_after FROM enrichment WHERE id=?',(mid,)).fetchone()
-    delay = DAY if parsed else QUEUE_POLL if queue and queue[0] in ('attempted','submitted') and now-queue[1]<1800 else 1800
+    delay = DAY if parsed or (queue and queue[0]=='rejected') else QUEUE_POLL if queue and queue[0] in ('attempted','submitted') and now-queue[1]<1800 else 1800
     with db:
         db.execute("""INSERT INTO enrichment(id,od_parsed,pause_seconds,replay_url,lookup_after)
             VALUES(?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET

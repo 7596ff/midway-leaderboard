@@ -60,10 +60,10 @@ class MidwayTest(unittest.TestCase):
                 daily_reserve=0
                 def leaders(self,*_):
                     self.assert_budget()
-                    return [dict(zip(m.COLUMNS.split(','),[11,now-600,960,True,[35,36,37,38]]))]
+                    return [dict(zip(m.COLUMNS.split(','),[11,now-m.HOUR-600,960,True,[35,36,37,38]]))]
                 def assert_budget(self): assert self.daily_reserve==0
                 def page(self,*_):
-                    assert self.daily_reserve==m.REFRESH_RESERVE
+                    assert self.daily_reserve==200
                     raise m.Quota('Backfill reserve')
             api=QuotaBackfill()
             with patch.object(m.time,'time',return_value=now):
@@ -89,6 +89,53 @@ class MidwayTest(unittest.TestCase):
             assert json.loads((p/'matches.json').read_text())=={'updated_at':'existing'}
             with m.archive(p) as db:
                 assert m.enrich.blocked_until(db,'opendota_daily_after')==m.START+86400
+
+    def test_outage_does_not_jump_the_standings_cursor(self):
+        t=m.START;now=t+15*m.HOUR
+        class Provider:
+            def __init__(self):self.calls=[];self.reject=False;self.bad=False
+            def leaders(self,lo,hi):
+                self.calls.append((lo,hi))
+                if self.reject:raise m.Quota('Test quota')
+                if self.bad:return [{'start_time':hi}]
+                return [dict(zip(m.COLUMNS.split(','),[len(self.calls),hi-1,950,True,[35,36,37,38]]))]
+        api=Provider()
+        with TemporaryDirectory() as d:
+            p=Path(d)
+            with m.archive(p) as db:
+                with db:db.executemany('INSERT INTO windows VALUES(?,?,0,1)',[(t,t),(t+2*m.HOUR,t+2*m.HOUR)])
+                assert m.archive_edge(db,t)==t+m.HOUR  # never skips the unfinished hour
+                assert m.poll_standings(db,api,t,now)
+                assert m.enrich.blocked_until(db,'standings_through')==t+3*m.HOUR
+            with m.archive(p) as db:
+                api.reject=True
+                with self.assertRaises(m.Quota):m.poll_standings(db,api,t,now+m.HOUR)
+                api.reject=False;api.bad=True
+                with self.assertRaises(ValueError):m.poll_standings(db,api,t,now+m.HOUR)
+                assert m.enrich.blocked_until(db,'standings_through')==t+3*m.HOUR
+                api.bad=False
+                assert m.poll_standings(db,api,t,now+2*m.HOUR)
+                assert m.enrich.blocked_until(db,'standings_through')==t+5*m.HOUR
+                assert api.calls==[(t,t+3*m.HOUR)]+[(t+2*m.HOUR,t+5*m.HOUR)]*3
+
+    def test_archive_cap_is_persistent_and_resets_at_utc_midnight(self):
+        from unittest.mock import patch
+        with TemporaryDirectory() as d,patch.object(m,'ARCHIVE_DAILY_BUDGET',20):
+            p=Path(d);now=m.START+23*m.HOUR
+            with m.archive(p) as db:m.charge_archive(db,10,now)
+            with m.archive(p) as db:
+                m.charge_archive(db,10,now)
+                with self.assertRaises(m.Quota):m.charge_archive(db,10,now)
+                assert m.enrich.blocked_until(db,'archive_units')==20
+                m.charge_archive(db,10,now+m.HOUR)
+                assert m.enrich.blocked_until(db,'archive_units')==10
+
+    def test_invalid_page_envelope_is_not_an_empty_hour(self):
+        from unittest.mock import Mock
+        api=m.OpenDota();api.rows=Mock(return_value=[{'batch':False}])
+        with self.assertRaises(ValueError):api.page(m.START,m.START+m.HOUR,m.START-1,0)
+        api.rows.return_value=[{'batch':None}]
+        assert api.page(m.START,m.START+m.HOUR,m.START-1,0)==[]
 
     def test_snapshot_fallback_and_single_endpoint(self):
         with TemporaryDirectory() as d, m.archive(Path(d)) as db:

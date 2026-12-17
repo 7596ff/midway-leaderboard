@@ -9,12 +9,19 @@ The static page under `docs/` reads `matches.json`. The private Python service
 stores match IDs, start times, duration, outcome, and hero IDs in SQLite. Only
 leaderboard candidates need individual match requests for public player names.
 It archives wins, losses, and short matches in resumable UTC-hour windows.
-Each run is bounded and works through older windows after current ones. Only
-the hourly recent-winner query can spend the last 240 daily quota units. If
-backfill is throttled after that query succeeds, the public snapshot still
-refreshes. Confirmed daily exhaustion pauses OpenDota work until the UTC reset
-without replacing the last snapshot. Very late or missing OpenDota records
-are not guaranteed; a partial archive is marked as such.
+Standings polls store a UTC `standings_through` cursor with their rows. After
+quota or an outage the collector resumes from that cursor (or the contiguous
+raw archive edge), with a one-hour overlap, instead of jumping to now. The full
+archive has a separate `(start_time, match_id)` cursor advanced only with a
+committed page. Recent gaps take precedence over older backfill. Newly closed
+hours get an extra hour of grace before being scanned. A bounded cursor
+prevents skipping time during an outage; OpenDota may still insert games late
+behind a completed scan or never index them.
+
+Archive requests are capped at 1,800 units per UTC day including retries, and
+quota is reserved for hourly standings. Replay enrichment yields while the
+forward archive is behind. Confirmed daily exhaustion pauses OpenDota work
+until the UTC reset; it does not replace the last snapshot.
 
 ## Run a private test
 
