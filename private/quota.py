@@ -79,8 +79,10 @@ class Ledger:
                             day*DAY+RESET_GUARD-now if now-day*DAY<RESET_GUARD else reset+RESET_GUARD-now,local=True)
             if lane!='standings' and day<=first:
                 raise Quota('First quota day is unaccounted; optional work waits for UTC reset',reset+RESET_GUARD-now,local=True)
-            day_units,lane_units=self.db.execute('SELECT COALESCE(SUM(units),0), '
-                 'COALESCE(SUM(CASE WHEN lane=? THEN units ELSE 0 END),0) FROM od_requests WHERE day=?',(lane,day)).fetchone()
+            day_units,lane_units,parse_used=self.db.execute('SELECT COALESCE(SUM(units),0), '
+                'COALESCE(SUM(CASE WHEN lane=? THEN units ELSE 0 END),0), '
+                "COALESCE(SUM(CASE WHEN lane='parse' THEN units ELSE 0 END),0) FROM od_requests WHERE day=?",
+                (lane,day)).fetchone()
             if day_units+units>DAILY or lane_units+units>LIMITS[lane]:
                 raise Quota(f'{lane} OpenDota daily budget used',reset+RESET_GUARD-now,local=True)
             if lane=='parse' and lane_units+units>20*((slot-day*DAY)//HOUR+1):
@@ -101,8 +103,10 @@ class Ledger:
             # A provider observation only reduces today's estimate. Keep the
             # remaining hourly slots, minus what this slot already spent.
             reserve=((reset-slot)//HOUR)*SLOT-spent_slot if lane!='standings' else 0
+            if lane=='archive':
+                reserve+=LIMITS['parse']-parse_used
             if provider_day==day and left-units<reserve:
-                raise Quota('OpenDota-reported balance reserved for standings',reset+RESET_GUARD-now,local=True)
+                raise Quota('OpenDota-reported balance reserved for higher-priority work',reset+RESET_GUARD-now,local=True)
             minute=int(now)//60
             minute_reserve=0 if lane=='standings' else SLOT
             if provider_minute==minute and minute_left-units<minute_reserve:

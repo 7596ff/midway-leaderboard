@@ -77,8 +77,8 @@ class BudgetTest(unittest.TestCase):
         self.next_day();first=self.spend('standings');self.gate.observe(first,200,445,50)
         second=self.spend('standings');self.gate.observe(second,200,2800,60)
         self.clock.now+=60
-        self.spend('archive')  # 435 - 10 >= 420 reserved
-        with self.assertRaisesRegex(Quota,'reserved'):self.spend('archive')
+        self.spend('parse')  # 435 - 10 >= 420 reserved
+        with self.assertRaisesRegex(Quota,'reserved'):self.spend('parse')
         self.next_day();self.spend('archive')
 
     def test_clock_rollback_fails_closed(self):
@@ -174,3 +174,10 @@ class BudgetTest(unittest.TestCase):
         stamps=self.db.execute('SELECT sent_at FROM od_requests ORDER BY id').fetchall()
         assert stamps[0]==stamps[1]
         with self.assertRaisesRegex(Quota,'slot'):self.spend('standings')
+
+    def test_raw_archive_cannot_spend_scarce_provider_balance_before_parse(self):
+        self.next_day();mid=self.spend('standings')
+        self.gate.observe(mid,200,700,50)
+        with self.assertRaisesRegex(Quota,'higher-priority'):self.spend('archive')
+        self.spend('parse')
+        self.spend('standings')
