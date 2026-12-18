@@ -210,6 +210,17 @@ class TestEnrich(unittest.TestCase):
             assert fake.reads==['matches/20','matches/21']
             assert db.execute('SELECT lookup_after FROM enrichment WHERE id=20').fetchone()==(NOW+e.DAY,)
 
+    def test_due_active_receipts_get_a_slice_without_starving_new_candidates(self):
+        fake=Fake()
+        with TemporaryDirectory() as d,m.archive(Path(d)) as db:
+            with db:
+                db.executemany("INSERT INTO enrichment(id,od_parsed,lookup_after,parse_state,request_after) VALUES(?,0,?,'submitted',?)",
+                               [(mid,NOW-1,NOW-300) for mid in (1,2,3)])
+            e.enrich_top(Path(d),db,fake,[(mid,950) for mid in range(1,9)],m.cache_match_details,m.Quota,
+                         settings(details=3,parse_requests=0),NOW)
+            assert fake.reads==['matches/1','matches/2','matches/4']
+            assert db.execute('SELECT od_parsed FROM enrichment WHERE id=1').fetchone()==(1,)
+
     def test_archive_lock_is_nonblocking(self):
         with TemporaryDirectory() as d,m.archive(Path(d)):
             with self.assertRaises(m.ArchiveBusy),m.archive(Path(d)):

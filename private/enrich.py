@@ -242,6 +242,12 @@ def enrich_top(state, db, api, top, remember_match, quota, args, now):
     # observation. A small set of fast but unparseable runs cannot hog the lane.
     checked = set()
     eligible = sorted(candidate_rows(),key=lambda row:(row[2] is not None,row[5]))
+    # Give a small slice to recently submitted jobs so daily throughput is
+    # actual parsed results, not just a growing queue of successful POSTs.
+    ready=[r for r in eligible if r[2]==0 and r[6]=='submitted' and r[5]<=now
+           and 0<=now-r[7]<ACTIVE_PARSE_WINDOW][:min(2,max(0,args.details-1))]
+    priority={r[0] for r in ready}
+    eligible=ready+[r for r in eligible if r[0] not in priority]
     rate_limited = max(blocked_until(db,'enrich_opendota_after'),blocked_until(db,'opendota_daily_after'))>now
     for mid,duration,parsed,pause,url,due,status,_,_,difficulty,_,local_pause in eligible:
         if rate_limited or counts['details']>=args.details or time.monotonic()>=deadline:
