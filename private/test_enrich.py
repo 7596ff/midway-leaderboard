@@ -88,7 +88,7 @@ class TestEnrich(unittest.TestCase):
             assert rows==[(1,0,None,None),(2,None,'submitted','test-job'),(3,None,'submitted','test-job')]
             with db:m.save_rows(db,[[1,m.START,950,True,[23,24,25,26]]])
             m.atomic(Path(d)/'heroes.json',{})
-            m.make_snapshot(Path(d),db,fake,0,published_at='unchanged')
+            m.make_snapshot(Path(d),db,published_at='unchanged')
             snap=json.loads((Path(d)/'matches.json').read_text())
             assert snap['updated_at']=='unchanged' and snap['matches'][0]['pause_seconds']==0
             assert 'replay_url' not in snap['matches'][0] and 'parse_job' not in snap['matches'][0]
@@ -119,11 +119,11 @@ class TestEnrich(unittest.TestCase):
                 assert extract.call_args.args[1]==1 and extract.call_args.kwargs=={'pauses':True}
             assert db.execute('SELECT id,seconds FROM replay_pause').fetchall()==[(1,6)]
             m.atomic(p/'heroes.json',{})
-            m.make_snapshot(p,db,Fake(),0)
+            m.make_snapshot(p,db)
             rows=json.loads((p/'matches.json').read_text())['matches']
             assert [(r['difficulty'],r['pause_seconds']) for r in rows]==[(3,6),(3,0)]
             m.cache_match_details(db,1,950,details(1,True,[]),NOW+120)
-            m.make_snapshot(p,db,Fake(),0)
+            m.make_snapshot(p,db)
             rows=json.loads((p/'matches.json').read_text())['matches']
             assert [r['pause_seconds'] for r in rows]==[0,0]
             assert e.replay_pause_result(b'{"pause_seconds":0}')==0
@@ -190,28 +190,25 @@ class TestEnrich(unittest.TestCase):
                 download.assert_called_once()
                 assert db.execute('SELECT attempts FROM replay_retry').fetchone()==(1,)
 
-    def test_detail_backoff_applies_to_the_whole_queue(self):
-        class Limited(Fake):
-            def get(self,path):
-                self.reads.append(path);raise m.Quota('test throttle',150)
-        fake=Limited()
+    def test_rejected_and_parsed_without_replay_do_not_spend_detail_quota(self):
+        fake=Fake()
         with TemporaryDirectory() as d,m.archive(Path(d)) as db:
-            for t in (NOW,NOW+120,NOW+151):
-                e.enrich_top(Path(d),db,fake,[(1,950),(2,950)],m.cache_match_details,m.Quota,settings(),t)
-            assert fake.reads==['matches/1','matches/1']
-            assert fake.posts==[]
-            assert e.blocked_until(db,'enrich_opendota_after')==NOW+301
+            with db:
+                db.executemany('INSERT INTO enrichment(id,od_parsed,parse_state) VALUES(?,?,?)',
+                               [(1,0,'rejected'),(2,1,None)])
+            e.enrich_top(Path(d),db,fake,[(1,950),(2,951)],m.cache_match_details,m.Quota,settings(),NOW)
+            assert fake.reads==[] and fake.posts==[]
 
-    def test_opendota_skips_requests_when_quota_headers_leave_no_room(self):
-        import time
-        api=m.OpenDota(daily_reserve=240)
-        api.minute=int(time.time())//60
-        api.remaining=9
-        with self.assertRaises(m.Quota):api.request_parse(2)
-        api.remaining=60
-        api.remaining_day=245
-        with self.assertRaises(m.Quota) as blocked:api.request_parse(2)
-        assert blocked.exception.retry_in==1800
+    def test_unvisited_candidates_get_budget_ahead_of_due_repolls(self):
+        fake=Fake()
+        with TemporaryDirectory() as d,m.archive(Path(d)) as db:
+            with db:
+                db.executemany('INSERT INTO enrichment(id,od_parsed,lookup_after) VALUES(?,0,?)',
+                               [(mid,NOW-1) for mid in range(1,20)])
+            args=settings(details=2,parse_requests=0)
+            e.enrich_top(Path(d),db,fake,[(mid,950) for mid in range(1,25)],m.cache_match_details,m.Quota,args,NOW)
+            assert fake.reads==['matches/20','matches/21']
+            assert db.execute('SELECT lookup_after FROM enrichment WHERE id=20').fetchone()==(NOW+e.DAY,)
 
     def test_archive_lock_is_nonblocking(self):
         with TemporaryDirectory() as d,m.archive(Path(d)):

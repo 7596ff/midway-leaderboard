@@ -9,19 +9,20 @@ The static page under `docs/` reads `matches.json`. The private Python service
 stores match IDs, start times, duration, outcome, and hero IDs in SQLite. Only
 leaderboard candidates need individual match requests for public player names.
 It archives wins, losses, and short matches in resumable UTC-hour windows.
-Standings polls store a UTC `standings_through` cursor with their rows. After
-quota or an outage the collector resumes from that cursor (or the contiguous
-raw archive edge), with a one-hour overlap, instead of jumping to now. The full
-archive has a separate `(start_time, match_id)` cursor advanced only with a
-committed page. Recent gaps take precedence; scheduled collection no longer walks backward into seeded days. Newly closed
-hours get an extra hour of grace before being scanned. A bounded cursor
-prevents skipping time during an outage; OpenDota may still insert games late
-behind a completed scan or never index them.
+The hourly refresh always queries the latest three hours. A separate
+`standings_through` cursor tracks recovery instead of hiding an outage gap;
+`latest_poll_through` is not raw archive or difficulty coverage. The full
+archive moves forward with a transactionally committed `(start_time,match_id)`
+cursor. Late OpenDota indexing behind covered windows remains possible.
 
-Archive requests are capped at 1,800 units per UTC day including retries, and
-quota is reserved for hourly standings. Replay enrichment yields while the
-forward archive is behind. Confirmed daily exhaustion pauses OpenDota work
-until the UTC reset; it does not replace the last snapshot.
+Every OpenDota attempt, including retries and failures, is debited in the
+private SQLite ledger before sending. The fixed daily limits are 480 standings
+(20 per UTC hour), 480 replay/metadata (paced at 20 per hour), and 1,440 raw
+archive. Lanes do not borrow. The shared rolling minute admits at most 50
+units, and optional work at most 30. The first UTC day runs standings only;
+optional work starts after a known reset. Provider quota headers can tighten
+the budget. These limits cannot protect against other clients spending the
+same anonymous quota.
 
 ## Run a private test
 

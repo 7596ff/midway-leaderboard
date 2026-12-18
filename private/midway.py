@@ -17,6 +17,7 @@ from urllib.parse import urlencode, urlsplit
 from urllib.request import Request, build_opener
 
 import enrich
+from quota import Ledger, Quota, SCHEMA as QUOTA_SCHEMA, THROTTLE_CEILING
 
 START = int(datetime(2026, 12, 3, tzinfo=timezone.utc).timestamp())
 HOUR = 3600
@@ -28,9 +29,6 @@ ARCHIVE_FILTER = 'won=1 AND duration>900'
 DIFFICULTIES = ('1','2','3','4','5','insanity')
 LEADERBOARD_SIZE = 100
 TIER_SCAN_LIMIT = 1000
-# One 10-unit Explorer request per hourly standings refresh.
-REFRESH_RESERVE = 24 * 10
-ARCHIVE_DAILY_BUDGET = 1800  # Archive only; one Explorer request costs 10.
 ARCHIVE_GRACE = 2 * HOUR
 STANDINGS_OVERLAP = HOUR
 STANDINGS_STEP = 2 * HOUR
@@ -52,13 +50,6 @@ def atomic(path, data):
             temp.unlink(missing_ok=True)
 
 
-class Quota(Exception):
-    def __init__(self,message,retry_in=60,*,daily=False):
-        super().__init__(message)
-        self.retry_in=retry_in
-        self.daily=daily
-
-
 class ArchiveBusy(Exception):
     pass
 
@@ -68,57 +59,63 @@ def limit_header(value):
 
 
 class OpenDota:
-    def __init__(self, *, daily_reserve=0):
-        self.daily_reserve = daily_reserve
-        self.remaining_day = None
-        self.remaining = None
-        self.minute = None
-        self.opener = build_opener(enrich.NoRedirect())
-        self.before_request = None
+    def __init__(self, ledger=None, lane='parse'):
+        self.ledger=ledger
+        self.lane=lane
+        self.opener=build_opener(enrich.NoRedirect())
 
-    def get(self, path, *, explorer=False, method='GET'):
-        now = int(time.time()) // 60
-        if now != self.minute:
-            self.remaining = None
-        cost=10 if explorer or method=='POST' else 1
-        if self.daily_reserve and self.remaining_day is not None and self.remaining_day-cost<self.daily_reserve:
-            raise Quota('Leaving OpenDota daily quota for the archive',1800)
-        if self.remaining is not None and self.remaining < cost:
-            if not explorer:
-                raise Quota('OpenDota minute budget exhausted',61-int(time.time())%60)
-            time.sleep(61 - time.time() % 60)
-        self.minute = int(time.time()) // 60
-        req = Request(API + path, data=b'' if method=='POST' else None, method=method,
-                      headers={'Accept': 'application/json', 'User-Agent': 'midway-leaderboard/1'})
-        for attempt in range(2):
-            if self.before_request is not None:
-                self.before_request(cost)
+    def get(self,path,*,method='GET'):
+        if self.ledger is None:
+            raise RuntimeError('OpenDota network requests require the shared quota ledger')
+        if method=='GET' and path.startswith('explorer?'):
+            kind,cost='explorer',10
+        elif method=='POST' and re.fullmatch(r'request/[1-9][0-9]{0,18}',path):
+            kind,cost='parse',10
+        elif method=='GET' and (path=='constants/heroes' or re.fullmatch(r'(?:request|matches)/[1-9][0-9]{0,18}',path)):
+            kind,cost='detail',1
+        else:
+            raise ValueError('Unsupported OpenDota request')
+        attempts=2 if self.lane=='standings' else 1
+        req=Request(API+path,data=b'' if method=='POST' else None,method=method,
+                    headers={'Accept':'application/json','User-Agent':'midway-leaderboard/1'})
+        for attempt in range(attempts):
+            receipt=self.ledger.debit(self.lane,kind,cost)
             try:
-                with self.opener.open(req, timeout=20) as res:
-                    self.remaining = limit_header(res.headers.get('X-Rate-Limit-Remaining-Minute'))
-                    self.remaining_day = limit_header(res.headers.get('X-Rate-Limit-Remaining-Day'))
-                    buf = res.read(8_000_001)
-                break
+                with self.opener.open(req,timeout=20) as res:
+                    self.ledger.observe(receipt,res.status,
+                        limit_header(res.headers.get('X-Rate-Limit-Remaining-Day')),
+                        limit_header(res.headers.get('X-Rate-Limit-Remaining-Minute')))
+                    buf=res.read(8_000_001)
             except HTTPError as e:
-                if e.code != 429:
-                    raise
-                raw_delay = e.headers.get('Retry-After', '')
-                daily = limit_header(e.headers.get('X-Rate-Limit-Remaining-Day'))
+                code=e.code
+                daily_left=limit_header(e.headers.get('X-Rate-Limit-Remaining-Day'))
+                minute_left=limit_header(e.headers.get('X-Rate-Limit-Remaining-Minute'))
+                daily=code==429 and daily_left is not None and daily_left<=0
+                delay=enrich.retry_delay(e.headers.get('Retry-After',''),60) if code==429 else 0
+                self.ledger.observe(receipt,code,daily_left,minute_left,retry_after=delay,daily=daily)
+                if code==429:
+                    e.close()
+                    if not daily and delay<=60 and attempt+1<attempts:
+                        time.sleep(delay)
+                        continue
+                    raise Quota('OpenDota daily quota exhausted' if daily else 'OpenDota shared rate limit',
+                                min(delay,THROTTLE_CEILING),daily=daily) from None
+                if 500<=code<600 and attempt+1<attempts:
+                    e.close()
+                    time.sleep(2)
+                    continue
                 e.close()
-                daily_exhausted = daily is not None and daily < 0
-                if daily_exhausted:
-                    # OpenDota expires its anonymous daily bucket at end of UTC day.
-                    reset=86400-int(time.time())%86400
-                    raise Quota('OpenDota daily quota exhausted; keeping last snapshot',
-                                max(reset,enrich.retry_delay(raw_delay,reset)),daily=True) from None
-                delay = enrich.retry_delay(raw_delay,65)
-                if attempt or not explorer or delay>120:
-                    raise Quota('OpenDota quota exhausted; keeping last snapshot',delay) from None
-                time.sleep(max(1, delay))
-                self.minute = int(time.time()) // 60
-        if len(buf) > 8_000_000:
-            raise ValueError('Oversized OpenDota response')
-        return json.loads(buf)
+                raise
+            except OSError:
+                # The debit remains even for timeout or a broken connection.
+                # Leave status NULL if no HTTP response was observed.
+                if attempt+1<attempts:
+                    time.sleep(2)
+                    continue
+                raise
+            if len(buf)>8_000_000:
+                raise ValueError('Oversized OpenDota response')
+            return json.loads(buf)
 
     def request_parse(self, mid):
         if type(mid) is not int or mid<=0:
@@ -143,7 +140,7 @@ class OpenDota:
         return True
 
     def rows(self, sql):
-        data = self.get('explorer?' + urlencode({'sql': sql}), explorer=True)
+        data = self.get('explorer?' + urlencode({'sql': sql}))
         if not isinstance(data,dict) or data.get('err') or not isinstance(data.get('rows'), list):
             raise ValueError('OpenDota Explorer query failed')
         return data['rows']
@@ -182,15 +179,21 @@ CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,value INTEGER NOT NULL)
 
 
 @contextmanager
-def archive(state):
+def archive(state,*,wait=0):
     state.mkdir(mode=0o700, parents=True, exist_ok=True)
     with (state / 'collect.lock').open('a') as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise ArchiveBusy('another archive operation is active') from None
+        deadline=time.monotonic()+wait
+        while True:
+            try:
+                fcntl.flock(lock,fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                left=deadline-time.monotonic()
+                if left<=0:
+                    raise ArchiveBusy('another archive operation is active') from None
+                time.sleep(min(left,0.25))
         with closing(sqlite3.connect(state / 'archive.sqlite3', timeout=10)) as db:
-            db.executescript(SCHEMA + enrich.SCHEMA)
+            db.executescript(SCHEMA + enrich.SCHEMA + QUOTA_SCHEMA)
             yield db
 
 
@@ -297,28 +300,19 @@ def scan_summary(db, candidates, limit):
     return {'candidates':len(ids),'classified':classified,'limit':limit}
 
 
-def make_snapshot(state, db, api, detail_budget, *, published_at=None, scan_limit=TIER_SCAN_LIMIT):
-    known = json.loads((state/'heroes.json').read_text())
+def make_snapshot(state,db,*,published_at=None,scan_limit=TIER_SCAN_LIMIT):
+    try:
+        known=json.loads((state/'heroes.json').read_text())
+    except FileNotFoundError:
+        known={}
     top = db.execute(f'SELECT id,start,duration,heroes FROM matches WHERE {ARCHIVE_FILTER} ORDER BY duration,id LIMIT 100').fetchall()
-    loaded=0
-    if enrich.blocked_until(db,'opendota_daily_after')>int(time.time()):
-        detail_budget=0
     cache={}
 
-    def record(mid,start,duration,heroes,*,fetch=False):
-        nonlocal loaded,detail_budget
+    def record(mid,start,duration,heroes):
         if mid in cache:
             return cache[mid]
         row=db.execute('SELECT players FROM roster WHERE id=?',(mid,)).fetchone()
         pairs=json.loads(row[0]) if row else None
-        if fetch and pairs is None and loaded<detail_budget:
-            loaded+=1
-            try:
-                pairs=cache_match_details(db,mid,duration,api.get(f'matches/{mid}'),int(time.time()))
-            except Quota:
-                detail_budget=0
-            except (OSError, ValueError):
-                pass  # Show hero-only fallback and retry when a detail becomes available.
         pairs = pairs if pairs is not None else [(i,None) for i in json.loads(heroes)]
         details=db.execute("""SELECT COALESCE(enrichment.pause_seconds,replay_pause.seconds),difficulty,insanity_level
             FROM enrichment LEFT JOIN replay_pause USING(id) WHERE id=?""",(mid,)).fetchone()
@@ -327,7 +321,7 @@ def make_snapshot(state, db, api, detail_budget, *, published_at=None, scan_limi
             for hid,player in pairs]}
         return cache[mid]
 
-    records=[record(*row,fetch=True) for row in top]
+    records=[record(*row) for row in top]
     buckets=tier_rows(db)
     difficulties={tier:[record(*row) for row in rows] for tier,rows in buckets.items()}
     candidates=scan_candidates(db,buckets,scan_limit)
@@ -340,10 +334,11 @@ def make_snapshot(state, db, api, detail_budget, *, published_at=None, scan_limi
         first=prev
     payload={'updated_at':published_at or iso(int(time.time())),'coverage_from':iso(first),'coverage_through':iso(through),
              'standings_through':iso(enrich.blocked_until(db,'standings_through') or None),
+             'latest_poll_through':iso(enrich.blocked_until(db,'latest_poll_through') or None),
              'partial':first!=START or through is None or through < int(time.time())//HOUR*HOUR-HOUR,
              'matches':records,'difficulties':difficulties,'difficulty_scan':scan_summary(db,candidates,scan_limit)}
     atomic(state/'matches.json',payload)
-    print(f'{len(records)} leaderboard rows; {loaded} match details attempted; archive from {payload["coverage_from"]}',flush=True)
+    print(f'{len(records)} leaderboard rows; archive from {payload["coverage_from"]}',flush=True)
 
 
 def archive_edge(db,anchor):
@@ -356,115 +351,139 @@ def archive_edge(db,anchor):
     return cursor
 
 
-def poll_standings(db,api,anchor,now):
-    # A completed raw hour covers every win in that hour. Otherwise resume
-    # from the last poll we committed, not from last two hours on the clock.
-    cursor=max(archive_edge(db,anchor),enrich.blocked_until(db,'standings_through'))
-    if cursor>=now:
-        return False
-    lo=max(START,cursor-STANDINGS_OVERLAP)
-    hi=min(now,cursor+STANDINGS_STEP)
+def standings_write(db,api,lo,hi,*,through=None,latest=False):
     rows=api.leaders(lo,hi)
     if len(rows)>100 or any(not isinstance(row,dict) or type(row.get('start_time')) is not int
                             or not lo<=row['start_time']<hi for row in rows):
         raise ValueError('Invalid standings interval')
-    # The caller owns the single archive lock; save rows and the cursor in
-    # one transaction, including a genuine empty result.
     with db:
         save_rows(db,([r[k] for k in COLUMNS.split(',')] for r in rows))
-        db.execute("INSERT OR REPLACE INTO settings VALUES('standings_through',?)",(hi,))
-    print(f'Standings cursor through {iso(hi)} ({len(rows)} winners)',flush=True)
+        if latest:
+            db.execute("INSERT OR REPLACE INTO settings VALUES('latest_poll_through',?)",(hi,))
+        if through is not None:
+            db.execute("INSERT OR REPLACE INTO settings VALUES('standings_through',?)",(through,))
+    return len(rows)
+
+
+def poll_standings(db,api,anchor,now):
+    # The hourly poll always includes fresh, indexed starts, even when a
+    # separate historical cursor is hours behind. Do not skip missing hours.
+    cursor=max(archive_edge(db,anchor),enrich.blocked_until(db,'standings_through'))
+    latest=enrich.blocked_until(db,'latest_poll_through')
+    lo=max(START,now-3*HOUR)
+    if latest//HOUR<now//HOUR:
+        count=standings_write(db,api,lo,now,through=now if lo<=cursor<=now else None,latest=True)
+        print(f'Latest standings poll through {iso(now)} ({count} winners)',flush=True)
+        return True
+    return False
+
+
+def poll_gap(db,api,anchor,now):
+    cursor=max(archive_edge(db,anchor),enrich.blocked_until(db,'standings_through'))
+    if cursor>=now:
+        return False
+    latest=enrich.blocked_until(db,'latest_poll_through')
+    if latest and latest-3*HOUR<=cursor<=latest:
+        # Both successful queried intervals now connect, no duplicate query.
+        with db:db.execute("INSERT OR REPLACE INTO settings VALUES('standings_through',?)",(latest,))
+        return True
+    hi=min(now,cursor+STANDINGS_STEP)
+    count=standings_write(db,api,max(START,cursor-STANDINGS_OVERLAP),hi,through=hi)
+    print(f'Standings gap cursor through {iso(hi)} ({count} winners)',flush=True)
+    if latest and latest-3*HOUR<=hi<latest:
+        with db:db.execute("INSERT OR REPLACE INTO settings VALUES('standings_through',?)",(latest,))
     return True
-
-
-def charge_archive(db,units,now):
-    day=now//86400
-    used=enrich.blocked_until(db,'archive_units') if enrich.blocked_until(db,'archive_day')==day else 0
-    if used+units>ARCHIVE_DAILY_BUDGET:
-        raise Quota(f'Local archive limit of {ARCHIVE_DAILY_BUDGET} units reached')
-    # Count the request before sending it; failures/restarts cannot bypass the cap.
-    with db:
-        db.executemany('INSERT OR REPLACE INTO settings VALUES(?,?)',
-                       (('archive_day',day),('archive_units',used+units)))
 
 
 def archive_through(now):
     return now//HOUR*HOUR-ARCHIVE_GRACE
 
 
-def collect_recent_then_backfill(db, api, pages, now):
-    through=archive_through(now)
-    with db:
-        db.execute("INSERT OR IGNORE INTO settings VALUES('anchor',?)",(max(START,through-HOUR),))
-    anchor=db.execute("SELECT value FROM settings WHERE key='anchor'").fetchone()[0]
-    if enrich.blocked_until(db,'opendota_daily_after')>now:
-        return False
+def archive_pages(db,api,anchor,through,pages):
+    worked=False
+    for _ in range(pages):
+        window=choose_window(db,anchor,through)
+        if window is None:
+            break
+        try:
+            n,done=page_into_window(db,api,window)
+        except (Quota,OSError,ValueError) as e:
+            print(f'Archive deferred ({reason(e)}); keeping committed rows',flush=True)
+            break
+        worked=True
+        print('Archived page:',iso(window),n,'complete' if done else 'more',flush=True)
+    return worked
+
+
+def reason(error):
+    return str(error) if isinstance(error,Quota) else f'HTTP {error.code}' if isinstance(error,HTTPError) else type(error).__name__
+
+
+def previous_published_at(state,db):
+    latest=enrich.blocked_until(db,'latest_poll_through')
+    if latest:
+        return iso(latest)
     try:
-        fresh=poll_standings(db,api,anchor,now)
-    except Quota as e:
-        if not e.daily:
-            raise
-        enrich.defer_until(db,'opendota_daily_after',int(time.time())+e.retry_in)
-        print(f'{e}; waiting for the UTC reset',flush=True)
-        return False
-    api.daily_reserve=((86400-now%86400+HOUR-1)//HOUR)*10
-    api.before_request=lambda units:charge_archive(db,units,int(time.time()))
-    try:
-        for _ in range(pages):
-            window=choose_window(db,anchor,through)
-            if window is None:
-                break
+        return json.loads((state/'matches.json').read_text())['updated_at']
+    except FileNotFoundError:
+        old=enrich.blocked_until(db,'standings_through')
+        return iso(old) if old else iso(0)
+
+
+def sync(state,args):
+    # A resumed persistent timer may arrive during an optional worker. Only
+    # standings wait for the writer lock; optional timers still yield.
+    with archive(state,wait=125 if args.action=='collect' else 0) as db:
+        now=int(time.time())
+        ledger=Ledger(db)
+        ledger.initialize()
+        lane={'collect':'standings','archive':'archive','seed':'archive'}.get(args.action,'parse')
+        api=OpenDota(ledger,lane)
+        if args.action in ('seed','collect','archive','enrich') and enrich.blocked_until(db,'opendota_daily_after')>now:
+            print('Waiting for recorded OpenDota daily reset',flush=True)
+            return
+        through=archive_through(now)
+        with db:db.execute("INSERT OR IGNORE INTO settings VALUES('anchor',?)",(max(START,through-HOUR),))
+        anchor=enrich.blocked_until(db,'anchor')
+        if args.action=='collect':
+            # Repair a crash between the SQLite commit and publishing its snapshot,
+            # even if this hour's attempt will fail.
+            latest=enrich.blocked_until(db,'latest_poll_through')
+            if latest:
+                try:stored=json.loads((state/'matches.json').read_text()).get('updated_at')
+                except FileNotFoundError:stored=None
+                if stored!=iso(latest):
+                    make_snapshot(state,db,published_at=iso(latest),scan_limit=args.scan_limit)
             try:
-                n,done=page_into_window(db,api,window)
+                fresh=poll_standings(db,api,anchor,now)
             except (Quota,OSError,ValueError) as e:
-                if isinstance(e,Quota) and e.daily:
-                    enrich.defer_until(db,'opendota_daily_after',int(time.time())+e.retry_in)
-                reason=str(e) if isinstance(e,Quota) else f'HTTP {e.code}' if isinstance(e,HTTPError) else type(e).__name__
-                print(f'Backfill deferred ({reason}); keeping committed rows',flush=True)
-                break
-            print('Archived page:',iso(window),n,'complete' if done else 'more',flush=True)
-    finally:
-        api.before_request=None
-    return fresh
-
-
-def sync(state, args):
-    api=OpenDota(daily_reserve=REFRESH_RESERVE if args.action=='enrich' else 0)
-    with archive(state) as db:
-        if not (state/'heroes.json').exists():
-            atomic(state/'heroes.json',api.get('constants/heroes'))
-        if args.action=='seed':
-            # Fast provisional leaderboard, not evidence that the match archive is complete.
-            now=int(time.time())
-            for lo in range(args.seed_from or START,now,86400):
-                for begin,end in ((lo,min(lo+86400,now)),):
-                    try:
-                        rows=api.leaders(begin,end)
-                    except HTTPError as e:
-                        if e.code!=400: raise
-                        split=(begin+end)//2
-                        rows=api.leaders(begin,split)+api.leaders(split,end)
-                    with db:
-                        save_rows(db,([r[k] for k in COLUMNS.split(',')] for r in rows))
-                    print('Seed leaderboard:',iso(begin),len(rows),flush=True)
-        elif args.action=='collect':
-            if not collect_recent_then_backfill(db,api,args.pages,int(time.time())):
+                print(f'Standings not refreshed ({reason(e)})',flush=True)
                 return
-        if args.action=='enrich':
-            anchor=enrich.blocked_until(db,'anchor')
-            if not anchor or archive_edge(db,anchor)<archive_through(int(time.time())):
-                return  # Close forward ingestion gaps before spending quota on optional details.
-            top=scan_candidates(db,tier_rows(db),args.scan_limit)
-            if not enrich.enrich_top(state,db,api,top,cache_match_details,Quota,args,int(time.time())):
-                return
-            # Metadata refresh must not make stale match ingestion look fresh.
+            if fresh:
+                make_snapshot(state,db,published_at=iso(now),scan_limit=args.scan_limit)
+            # Use the second slot for recovery only once the fresh poll is committed.
             try:
-                published_at=json.loads((state/'matches.json').read_text())['updated_at']
-            except FileNotFoundError:
-                published_at=None
-            make_snapshot(state,db,api,0,published_at=published_at,scan_limit=args.scan_limit)
-        else:
-            make_snapshot(state,db,api,args.details,scan_limit=args.scan_limit)
+                if poll_gap(db,api,anchor,now):
+                    make_snapshot(state,db,published_at=previous_published_at(state,db),scan_limit=args.scan_limit)
+            except (Quota,OSError,ValueError) as e:
+                print(f'Standings catch-up deferred ({reason(e)})',flush=True)
+            return
+        if args.action=='archive':
+            if not archive_pages(db,api,anchor,through,args.pages):
+                return
+        elif args.action=='enrich':
+            if not (state/'heroes.json').exists():
+                try:atomic(state/'heroes.json',api.get('constants/heroes'))
+                except (Quota,OSError,ValueError):pass
+            top=scan_candidates(db,tier_rows(db),args.scan_limit)
+            if not enrich.enrich_top(state,db,api,top,cache_match_details,Quota,args,now):
+                return
+        elif args.action=='seed':
+            # Manual seeding is metered too; it carries no coverage claim.
+            for lo in range(args.seed_from or START,now,86400):
+                rows=api.leaders(lo,min(lo+86400,now))
+                with db:save_rows(db,([r[k] for k in COLUMNS.split(',')] for r in rows))
+        make_snapshot(state,db,published_at=previous_published_at(state,db),scan_limit=args.scan_limit)
 
 
 def handler(state, preview_site=None):
@@ -505,7 +524,7 @@ def handler(state, preview_site=None):
 def main():
     os.umask(0o077)
     cli=argparse.ArgumentParser(description=__doc__)
-    cli.add_argument('action',choices=('seed','collect','snapshot','serve','preview','enrich'))
+    cli.add_argument('action',choices=('seed','collect','archive','snapshot','serve','preview','enrich'))
     cli.add_argument('--state',type=Path,required=True)
     cli.add_argument('--site',type=Path)
     cli.add_argument('--port',type=int,default=8146)
@@ -532,7 +551,7 @@ def main():
         try:
             sync(args.state,args)
         except ArchiveBusy as e:
-            cli.exit(0 if args.action=='enrich' else 1,f'{e}\n')
+            cli.exit(0 if args.action in ('enrich','archive') else 1,f'{e}\n')
         except Quota as e:
             cli.exit(1,f'{e}\n')
 

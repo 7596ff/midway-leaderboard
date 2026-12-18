@@ -35,6 +35,7 @@ DAY = 86400
 MAX_ATTEMPTS = 3
 RETRY_DELAYS = (120, 600)
 QUEUE_POLL = 120
+ACTIVE_PARSE_WINDOW = 2 * 3600
 
 
 def next_attempt(now, attempts):
@@ -70,11 +71,6 @@ def defer_until(db,key,when):
         db.execute('INSERT OR REPLACE INTO settings VALUES(?,?)',(key,when))
 
 
-def record_opendota_limit(db, error, now):
-    key='opendota_daily_after' if error.daily else 'enrich_opendota_after'
-    defer_until(db,key,now+error.retry_in)
-
-
 def valve_url(url, mid):
     # This comes from OpenDota over TLS, not from the public API or a browser.
     # Valve advertises HTTP replay URLs; those hosts do not all provide HTTPS.
@@ -97,7 +93,16 @@ def pause_seconds(doc):
 def remember(db, mid, doc, now):
     parsed = (doc.get('od_data') or {}).get('has_parsed') is True
     queue = db.execute('SELECT parse_state,request_after FROM enrichment WHERE id=?',(mid,)).fetchone()
-    delay = DAY if parsed or (queue and queue[0]=='rejected') else QUEUE_POLL if queue and queue[0] in ('attempted','submitted') and now-queue[1]<1800 else 1800
+    attempts=db.execute('SELECT attempts FROM parse_retry WHERE id=?',(mid,)).fetchone()
+    active=queue and queue[0] in ('attempted','submitted') and 0<=now-queue[1]<ACTIVE_PARSE_WINDOW
+    if parsed or (attempts and attempts[0]>=MAX_ATTEMPTS):
+        delay=DAY
+    elif active:
+        delay=QUEUE_POLL
+    else:
+        # Unparsed results are not a fresh finding every half hour. New
+        # candidates and known completed jobs get the budget before rechecks.
+        delay=DAY
     with db:
         db.execute("""INSERT INTO enrichment(id,od_parsed,pause_seconds,replay_url,lookup_after)
             VALUES(?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET
@@ -233,21 +238,26 @@ def enrich_top(state, db, api, top, remember_match, quota, args, now):
                 db.execute('UPDATE enrichment SET request_after=?,lookup_after=MIN(lookup_after,?) WHERE id=?',
                            (recorded_at,now,mid))
 
-    # Check never-visited/oldest-due candidates first so one unreadable row cannot starve new ones.
+    # Preserve rank order among never-visited rows; then prefer the oldest due
+    # observation. A small set of fast but unparseable runs cannot hog the lane.
     checked = set()
-    eligible = sorted(candidate_rows(),key=lambda r:r[5])
+    eligible = sorted(candidate_rows(),key=lambda row:(row[2] is not None,row[5]))
     rate_limited = max(blocked_until(db,'enrich_opendota_after'),blocked_until(db,'opendota_daily_after'))>now
-    for mid,duration,parsed,pause,url,due,*_ in eligible:
+    for mid,duration,parsed,pause,url,due,status,_,_,difficulty,_,local_pause in eligible:
         if rate_limited or counts['details']>=args.details or time.monotonic()>=deadline:
             break
-        if (parsed and pause is not None and url) or due>now:
+        if (status=='rejected' or (parsed and (not url or (difficulty is not None and
+                (pause is not None or local_pause is not None)))) or due>now):
             continue
         counts['details'] += 1
         try:
             remember_match(db,mid,duration,api.get(f'matches/{mid}'),now)
             checked.add(mid)
         except quota as e:
-            record_opendota_limit(db,e,int(time.time()) if e.daily else now)
+            if e.local:
+                counts['details']-=1
+            else:
+                print(f'OpenDota enrichment deferred ({e})',flush=True)
             rate_limited = True
             break
         except (OSError, ValueError):
@@ -255,7 +265,8 @@ def enrich_top(state, db, api, top, remember_match, quota, args, now):
                 db.execute('UPDATE enrichment SET lookup_after=? WHERE id=?',(now+1800,mid))
 
     if not rate_limited and blocked_until(db,'enrich_submit_after')<=now:
-        for mid,duration,parsed,_,url,_,status,requested_at,*_ in candidate_rows():
+        # First submissions precede retries for matches whose old job stalled.
+        for mid,duration,parsed,_,url,lookup_after,status,requested_at,*_ in sorted(candidate_rows(),key=lambda row:row[6] is not None):
             if counts['parse_requests']>=args.parse_requests or time.monotonic()>=deadline:
                 break
             if parsed!=0 or status not in (None,'submitted'):
@@ -280,10 +291,14 @@ def enrich_top(state, db, api, top, remember_match, quota, args, now):
                         continue
                     counts['details']+=1
                     if api.parse_job_pending(job):
-                        with db: db.execute('UPDATE parse_retry SET next_at=? WHERE id=?',(now+QUEUE_POLL,mid))
+                        with db:db.execute('UPDATE parse_retry SET next_at=? WHERE id=?',
+                                           (now+(QUEUE_POLL if now-requested_at<ACTIVE_PARSE_WINDOW else DAY),mid))
                         continue
                 except quota as e:
-                    record_opendota_limit(db,e,int(time.time()) if e.daily else now)
+                    if e.local:
+                        counts['details']-=1
+                    else:
+                        print(f'OpenDota enrichment deferred ({e})',flush=True)
                     break
                 except (OSError,ValueError):
                     with db: db.execute('UPDATE parse_retry SET next_at=? WHERE id=?',(now+QUEUE_POLL,mid))
@@ -301,13 +316,18 @@ def enrich_top(state, db, api, top, remember_match, quota, args, now):
                 new_job=api.request_parse(mid)
             except quota as e:
                 with db:
-                    db.execute('UPDATE enrichment SET parse_state=?,parse_job=?,request_after=? WHERE id=?',(status,job,requested_at,mid))
+                    db.execute('UPDATE enrichment SET parse_state=?,parse_job=?,request_after=?,lookup_after=? WHERE id=?',
+                               (status,job,requested_at,lookup_after,mid))
                     db.execute('INSERT OR REPLACE INTO parse_retry VALUES(?,?,?)',(mid,attempts,now+e.retry_in))
-                record_opendota_limit(db,e,int(time.time()) if e.daily else now)
+                if e.local:
+                    counts['parse_requests']-=1
+                else:
+                    print(f'OpenDota enrichment deferred ({e})',flush=True)
                 break
             except HTTPError as e:
                 code=e.code
                 e.close()
+                print(f'OpenDota parse request returned HTTP {code}',flush=True)
                 if 400<=code<500 and code!=408:
                     with db: db.execute("UPDATE enrichment SET parse_state='rejected' WHERE id=?",(mid,))
                 if code in (401,403):
@@ -397,6 +417,7 @@ def enrich_top(state, db, api, top, remember_match, quota, args, now):
                 counts['difficulty_known'] += difficulty is not None
             if needs_pause:
                 counts['pause_known'] += seconds is not None
-    if counts:
-        print('Enrichment pass:',dict(counts),flush=True)
-    return bool(counts)
+    completed={kind:count for kind,count in counts.items() if count}
+    if completed:
+        print('Enrichment pass:',completed,flush=True)
+    return bool(completed)
