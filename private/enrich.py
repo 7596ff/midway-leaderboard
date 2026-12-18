@@ -266,9 +266,12 @@ def enrich_top(state, db, api, top, remember_match, quota, args, now):
                 print(f'OpenDota enrichment deferred ({e})',flush=True)
             rate_limited = True
             break
-        except (OSError, ValueError):
+        except (OSError, ValueError) as e:
+            # Repeated missing or structurally unusable provider rows are not
+            # worth polling every half hour. Transient network errors still retry.
+            delay=DAY if isinstance(e,ValueError) or getattr(e,'code',None) in (404,410,422) else 1800
             with db:
-                db.execute('UPDATE enrichment SET lookup_after=? WHERE id=?',(now+1800,mid))
+                db.execute('UPDATE enrichment SET lookup_after=? WHERE id=?',(now+delay,mid))
 
     if not rate_limited and blocked_until(db,'enrich_submit_after')<=now:
         # First submissions precede retries for matches whose old job stalled.

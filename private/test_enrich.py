@@ -221,6 +221,23 @@ class TestEnrich(unittest.TestCase):
             assert fake.reads==['matches/1','matches/2','matches/4']
             assert db.execute('SELECT od_parsed FROM enrichment WHERE id=1').fetchone()==(1,)
 
+    def test_missing_and_invalid_details_do_not_poll_every_half_hour(self):
+        from email.message import Message
+        from urllib.error import HTTPError
+        class Broken(Fake):
+            def get(self,path):
+                self.reads.append(path)
+                if path.endswith('/1'):raise HTTPError('https://api.opendota.com',404,'missing',Message(),None)
+                if path.endswith('/2'):return {}
+                raise TimeoutError()
+        fake=Broken()
+        with TemporaryDirectory() as d,m.archive(Path(d)) as db:
+            top=[(mid,950) for mid in (1,2,3)]
+            for t in (NOW,NOW+1801):
+                e.enrich_top(Path(d),db,fake,top,m.cache_match_details,m.Quota,settings(parse_requests=0),t)
+            assert fake.reads==['matches/1','matches/2','matches/3','matches/3']
+            assert db.execute('SELECT lookup_after FROM enrichment WHERE id=1').fetchone()==(NOW+e.DAY,)
+
     def test_archive_lock_is_nonblocking(self):
         with TemporaryDirectory() as d,m.archive(Path(d)):
             with self.assertRaises(m.ArchiveBusy),m.archive(Path(d)):
